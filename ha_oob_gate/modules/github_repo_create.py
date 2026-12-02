@@ -612,7 +612,7 @@ class GitHubRepoCreateModule(BaseGateModule):
             )
             applied_topics = top_resp.get("names", all_topics) if code_top == 200 else []
 
-            # Attach newly created repo to Token Broker App (`locklab-oob-gate`) if it uses 'Only select repositories'
+            # Attach newly created repo to Token Broker App (`github_token`) if it uses 'Only select repositories'
             app_attached = token_inst_selection == "all"
             if (
                 create_mode != "github_app_org"

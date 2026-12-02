@@ -47,7 +47,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
             "audit_stdout": False,
             "module_config": {
                 "github_token": {
-                    "app_id": "5795593",
+                    "app_id": "123456",
                     "private_key_path": self.pem_path,
                     "vault_pat_path": os.path.join(self.tmp_dir.name, "nonexistent_vault_pat"),
                 },
@@ -69,7 +69,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
 
         # 1. Pre-tagging a newly created repo as `oob-write` is blocked by default
         ok_w, err_w = mod.validate(
-            {"repo": "locklabs/new-repo", "oob_tier": "write", "reason": "Try silent future pushes"},
+            {"repo": "example-org/new-repo", "oob_tier": "write", "reason": "Try silent future pushes"},
             self.caller,
             self.config,
         )
@@ -80,7 +80,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
         for sneaky_topic in ("oob-write", "agy-write", "oob-oob", "oob"):
             ok_t, err_t = mod.validate(
                 {
-                    "repo": "locklabs/new-repo",
+                    "repo": "example-org/new-repo",
                     "oob_tier": "oob",
                     "topics": ["home-assistant", sneaky_topic],
                     "reason": "Smuggle topic",
@@ -95,8 +95,8 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
         def fake_gh_installations(url, token, method="GET", payload=None):
             if url.endswith("/app/installations"):
                 return 200, [
-                    {"id": 101, "repository_selection": "all", "account": {"login": "Locknes", "type": "User"}},
-                    {"id": 102, "repository_selection": "all", "account": {"login": "locklabs", "type": "Organization"}},
+                    {"id": 101, "repository_selection": "all", "account": {"login": "example-user", "type": "User"}},
+                    {"id": 102, "repository_selection": "all", "account": {"login": "example-org", "type": "Organization"}},
                 ]
             return 404, {}
 
@@ -117,21 +117,21 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
             calls.append((method, url))
             if url.endswith("/app/installations"):
                 return 200, [
-                    {"id": 102, "repository_selection": "all", "account": {"login": "locklabs", "type": "Organization"}}
+                    {"id": 102, "repository_selection": "all", "account": {"login": "example-org", "type": "Organization"}}
                 ]
             if url.endswith("/app/installations/102/access_tokens"):
                 return 201, {"token": "ghs_temp_org_admin"}
             if url.endswith("/installation/token") and method == "DELETE":
                 return 204, {}
-            if url.endswith("/repos/locklabs/existing-secret") and method == "GET":
-                return 200, {"id": 999, "full_name": "locklabs/existing-secret"}
+            if url.endswith("/repos/example-org/existing-secret") and method == "GET":
+                return 200, {"id": 999, "full_name": "example-org/existing-secret"}
             return 500, {}
 
         with patch("ha_oob_gate.modules.github_repo_create.create_github_app_jwt", return_value="fake.jwt.sig"):
             with patch("ha_oob_gate.modules.github_repo_create._github_api_request", side_effect=fake_gh_existing):
                 resp = self.engine.submit_and_wait(
                     "github_repo_create",
-                    {"repo": "locklabs/existing-secret", "oob_tier": "oob", "reason": "Attempt clobber"},
+                    {"repo": "example-org/existing-secret", "oob_tier": "oob", "reason": "Attempt clobber"},
                     self.caller,
                     wait_seconds=0,
                 )
@@ -148,7 +148,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
             calls.append((method, url, token, payload))
             if url.endswith("/app/installations"):
                 return 200, [
-                    {"id": 102, "repository_selection": "all", "account": {"login": "locklabs", "type": "Organization"}}
+                    {"id": 102, "repository_selection": "all", "account": {"login": "example-org", "type": "Organization"}}
                 ]
             if url.endswith("/app/installations/102/access_tokens"):
                 if payload and payload.get("permissions", {}).get("administration") == "write":
@@ -156,18 +156,18 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                 return 201, {"token": "ghs_downscoped_single_repo_push", "expires_at": "2026-11-18T20:00:00Z"}
             if url.endswith("/installation/token") and method == "DELETE":
                 return 204, {}
-            if url.endswith("/repos/locklabs/ha-blueprints") and method == "GET":
+            if url.endswith("/repos/example-org/ha-blueprints") and method == "GET":
                 return 404, {"message": "Not Found"}
-            if url.endswith("/orgs/locklabs/repos") and method == "POST":
+            if url.endswith("/orgs/example-org/repos") and method == "POST":
                 return 201, {
                     "id": 55501,
-                    "full_name": "locklabs/ha-blueprints",
+                    "full_name": "example-org/ha-blueprints",
                     "private": False,
-                    "html_url": "https://github.com/locklabs/ha-blueprints",
-                    "clone_url": "https://github.com/locklabs/ha-blueprints.git",
-                    "ssh_url": "git@github.com:locklabs/ha-blueprints.git",
+                    "html_url": "https://github.com/example-org/ha-blueprints",
+                    "clone_url": "https://github.com/example-org/ha-blueprints.git",
+                    "ssh_url": "git@github.com:example-org/ha-blueprints.git",
                 }
-            if url.endswith("/repos/locklabs/ha-blueprints/topics") and method == "PUT":
+            if url.endswith("/repos/example-org/ha-blueprints/topics") and method == "PUT":
                 return 200, {"names": payload["names"]}
             return 500, {}
 
@@ -177,7 +177,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                     pending = self.engine.submit_and_wait(
                         "github_repo_create",
                         {
-                            "repo": "locklabs/ha-blueprints",
+                            "repo": "example-org/ha-blueprints",
                             "visibility": "public",
                             "description": "Clean Home Assistant blueprints",
                             "oob_tier": "oob",
@@ -202,7 +202,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                     resolved = self.engine.wait_for_resolution(req_id, timeout=5.0)
 
         self.assertEqual(resolved["status"], "approved")
-        self.assertEqual(resolved["repo"], "locklabs/ha-blueprints")
+        self.assertEqual(resolved["repo"], "example-org/ha-blueprints")
         self.assertEqual(resolved["visibility"], "public")
         self.assertEqual(resolved["topics"], ["oob-oob", "home-assistant", "frigate"])
         # Returned token MUST be the downscoped single-repo token, NEVER the org-admin token
@@ -222,26 +222,26 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
             calls.append((method, url, token, payload))
             if url.endswith("/app/installations"):
                 return 200, [
-                    {"id": 101, "repository_selection": "selected", "account": {"login": "Locknes", "type": "User"}}
+                    {"id": 101, "repository_selection": "selected", "account": {"login": "example-user", "type": "User"}}
                 ]
             if url.endswith("/user") and method == "GET":
-                return 200, {"login": "Locknes"}
-            if url.endswith("/repos/Locknes/ha-blueprints") and method == "GET":
+                return 200, {"login": "example-user"}
+            if url.endswith("/repos/example-user/ha-blueprints") and method == "GET":
                 return 404, {"message": "Not Found"}
             if url.endswith("/user/repos") and method == "POST":
                 return 201, {
                     "id": 77701,
-                    "full_name": "Locknes/ha-blueprints",
+                    "full_name": "example-user/ha-blueprints",
                     "private": False,
-                    "html_url": "https://github.com/Locknes/ha-blueprints",
-                    "clone_url": "https://github.com/Locknes/ha-blueprints.git",
+                    "html_url": "https://github.com/example-user/ha-blueprints",
+                    "clone_url": "https://github.com/example-user/ha-blueprints.git",
                 }
-            if url.endswith("/repos/Locknes/ha-blueprints/topics") and method == "PUT":
+            if url.endswith("/repos/example-user/ha-blueprints/topics") and method == "PUT":
                 return 200, {"names": payload["names"]}
             if url.endswith("/user/installations/101/repositories/77701") and method == "PUT":
                 return 204, {}
             if url.endswith("/app/installations/101/access_tokens") and method == "POST":
-                return 201, {"token": "ghs_single_repo_locknes_push", "expires_at": "2026-11-18T20:00:00Z"}
+                return 201, {"token": "ghs_single_repo_user_push", "expires_at": "2026-11-18T20:00:00Z"}
             return 500, {}
 
         webhooks = []
@@ -251,7 +251,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                     pending = self.engine.submit_and_wait(
                         "github_repo_create",
                         {
-                            "repo": "Locknes/ha-blueprints",
+                            "repo": "example-user/ha-blueprints",
                             "visibility": "public",
                             "mint_token": True,
                             "reason": "Create personal blueprints repo",
@@ -268,7 +268,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
 
         self.assertEqual(resolved["status"], "approved")
         self.assertTrue(resolved["app_installed"])
-        self.assertEqual(resolved["token"], "ghs_single_repo_locknes_push")
+        self.assertEqual(resolved["token"], "ghs_single_repo_user_push")
         self.assertNotIn("ghu_SECRET_USER_TOKEN_DO_NOT_LEAK", json.dumps(resolved))
         self.assertTrue(
             any(m == "PUT" and u.endswith("/user/installations/101/repositories/77701") for (m, u, _, _) in calls)
@@ -285,7 +285,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                     "ha_oob_gate.cli.send_unix_socket_request",
                     return_value={
                         "status": "approved",
-                        "html_url": "https://github.com/Locknes/ha-blueprints",
+                        "html_url": "https://github.com/example-user/ha-blueprints",
                         "visibility": "public",
                         "topics": ["oob-oob"],
                     },
@@ -296,7 +296,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                                 [
                                     "github-create-repo",
                                     "--repo",
-                                    "Locknes/ha-blueprints",
+                                    "example-user/ha-blueprints",
                                     "--visibility",
                                     "public",
                                     "--reason",
@@ -304,7 +304,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                                 ]
                             )
                         self.assertEqual(cm.exception.code, 0)
-        self.assertEqual(out_url.getvalue(), "https://github.com/Locknes/ha-blueprints\n")
+        self.assertEqual(out_url.getvalue(), "https://github.com/example-user/ha-blueprints\n")
         self.assertIn("[oob-auth]", err_url.getvalue())
 
     def test_two_app_split_isolates_creator_from_token_broker(self) -> None:
@@ -312,7 +312,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
         from ha_oob_gate.setup_github_app import build_app_manifest, update_github_repo_creator_config
 
         creator_manifest = build_app_manifest(role="repo-creator")
-        self.assertEqual(creator_manifest["name"], "locklab-repo-creator")
+        self.assertEqual(creator_manifest["name"], "ha-oob-repo-creator")
         self.assertEqual(
             creator_manifest["default_permissions"],
             {"administration": "write", "metadata": "read"},
@@ -331,8 +331,8 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
             private_key_path=creator_pem,
             user_oauth_path=Path(self.oauth_path),
         )
-        # Existing `github_token` App #1 (`5795593`) must remain completely untouched
-        self.assertEqual(updated_cfg["module_config"]["github_token"]["app_id"], "5795593")
+        # Existing `github_token` App #1 (`123456`) must remain completely untouched
+        self.assertEqual(updated_cfg["module_config"]["github_token"]["app_id"], "123456")
         self.assertEqual(updated_cfg["module_config"]["github_repo_create"]["app_id"], "999002")
 
         with open(self.oauth_path, "w", encoding="utf-8") as f:
@@ -350,25 +350,25 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
             api_calls.append((method, url, token, payload))
             if url.endswith("/app/installations"):
                 if token == "jwt_for_999002":
-                    # App #2 (`locklab-repo-creator`): selected-repos only
-                    return 200, [{"id": 202, "repository_selection": "selected", "account": {"login": "Locknes", "type": "User"}}]
-                if token == "jwt_for_5795593":
-                    # App #1 (`locklab-oob-gate`): token broker
-                    return 200, [{"id": 101, "repository_selection": "selected", "account": {"login": "Locknes", "type": "User"}}]
+                    # App #2 (`ha-oob-repo-creator`): selected-repos only
+                    return 200, [{"id": 202, "repository_selection": "selected", "account": {"login": "example-user", "type": "User"}}]
+                if token == "jwt_for_123456":
+                    # App #1 (`ha-oob-gate`): token broker
+                    return 200, [{"id": 101, "repository_selection": "selected", "account": {"login": "example-user", "type": "User"}}]
             if url.endswith("/user") and method == "GET":
-                return 200, {"login": "Locknes"}
-            if url.endswith("/repos/Locknes/ha-blueprints") and method == "GET":
+                return 200, {"login": "example-user"}
+            if url.endswith("/repos/example-user/ha-blueprints") and method == "GET":
                 return 404, {}
             if url.endswith("/user/repos") and method == "POST":
-                return 201, {"id": 88801, "full_name": "Locknes/ha-blueprints", "private": False}
+                return 201, {"id": 88801, "full_name": "example-user/ha-blueprints", "private": False}
             if url.endswith("/user/installations/202/repositories/88801") and method == "PUT":
                 return 204, {}
-            if url.endswith("/repos/Locknes/ha-blueprints/topics") and method == "PUT":
+            if url.endswith("/repos/example-user/ha-blueprints/topics") and method == "PUT":
                 return 200, {"names": payload["names"]}
             if url.endswith("/user/installations/101/repositories/88801") and method == "PUT":
                 return 204, {}
             if url.endswith("/app/installations/101/access_tokens") and method == "POST":
-                self.assertEqual(token, "jwt_for_5795593")
+                self.assertEqual(token, "jwt_for_123456")
                 return 201, {"token": "ghs_minted_by_token_broker_app1", "expires_at": "2026-11-18T21:00:00Z"}
             return 500, {}
 
@@ -378,7 +378,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                 with patch("ha_oob_gate.daemon.trigger_ha_webhook", side_effect=lambda cfg, p: (webhooks.append(p) or True)):
                     pending = split_engine.submit_and_wait(
                         "github_repo_create",
-                        {"repo": "Locknes/ha-blueprints", "visibility": "public", "mint_token": True, "reason": "2-app split"},
+                        {"repo": "example-user/ha-blueprints", "visibility": "public", "mint_token": True, "reason": "2-app split"},
                         self.caller,
                         wait_seconds=0,
                     )
@@ -394,7 +394,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
         # Creator App (202) was attached BEFORE topics PUT, and Token Broker App (101) was also attached
         method_urls = [(m, u.split("api.github.com")[-1]) for (m, u, _, _) in api_calls]
         idx_attach_creator = method_urls.index(("PUT", "/user/installations/202/repositories/88801"))
-        idx_topics = method_urls.index(("PUT", "/repos/Locknes/ha-blueprints/topics"))
+        idx_topics = method_urls.index(("PUT", "/repos/example-user/ha-blueprints/topics"))
         idx_attach_broker = method_urls.index(("PUT", "/user/installations/101/repositories/88801"))
         self.assertLess(idx_attach_creator, idx_topics)
         self.assertLess(idx_topics, idx_attach_broker)
@@ -403,7 +403,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
         # 1. `workflows=True` without `mint_token=True` fails validation cleanly
         bad = self.engine.submit_and_wait(
             "github_repo_create",
-            {"repo": "Locknes/ci-demo", "mint_token": False, "workflows": True, "reason": "bad"},
+            {"repo": "example-user/ci-demo", "mint_token": False, "workflows": True, "reason": "bad"},
             self.caller,
             wait_seconds=0,
         )
@@ -417,14 +417,14 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
 
         def fake_gh(url, token, method="GET", payload=None):
             if url.endswith("/app/installations"):
-                return 200, [{"id": 101, "repository_selection": "all", "account": {"login": "Locknes", "type": "User"}}]
+                return 200, [{"id": 101, "repository_selection": "all", "account": {"login": "example-user", "type": "User"}}]
             if url.endswith("/user") and method == "GET":
-                return 200, {"login": "Locknes"}
-            if url.endswith("/repos/Locknes/ci-demo") and method == "GET":
+                return 200, {"login": "example-user"}
+            if url.endswith("/repos/example-user/ci-demo") and method == "GET":
                 return 404, {}
             if url.endswith("/user/repos") and method == "POST":
-                return 201, {"id": 99901, "full_name": "Locknes/ci-demo", "private": False}
-            if url.endswith("/repos/Locknes/ci-demo/topics") and method == "PUT":
+                return 201, {"id": 99901, "full_name": "example-user/ci-demo", "private": False}
+            if url.endswith("/repos/example-user/ci-demo/topics") and method == "PUT":
                 return 200, {"names": payload["names"]}
             if url.endswith("/app/installations/101/access_tokens") and method == "POST":
                 mint_calls.append(payload)
@@ -438,7 +438,7 @@ class TestGitHubRepoCreateModule(unittest.TestCase):
                     pending = self.engine.submit_and_wait(
                         "github_repo_create",
                         {
-                            "repo": "Locknes/ci-demo",
+                            "repo": "example-user/ci-demo",
                             "visibility": "public",
                             "mint_token": True,
                             "workflows": True,

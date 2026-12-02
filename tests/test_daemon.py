@@ -593,21 +593,21 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
 
         # 1. Adversarial & invalid allow_pvcs inputs must be rejected fail-closed
         bad_cases = [
-            {"role": "view", "namespaces": ["media-servers"], "allow_pvcs": ["pvc-app-data"], "reason": "view with pvc"},
-            {"role": "jit-workload-operator", "namespaces": ["media-servers"], "allow_pvcs": ["pvc--inject"], "reason": "double dash"},
-            {"role": "jit-workload-operator", "namespaces": ["media-servers"], "allow_pvcs": ["*"], "reason": "wildcard"},
-            {"role": "jit-workload-operator", "namespaces": ["media-servers"], "allow_pvcs": ["BadUpper"], "reason": "uppercase"},
-            {"role": "jit-workload-operator", "namespaces": ["media-servers"], "allow_pvcs": ["../secret"], "reason": "path"},
-            {"role": "jit-workload-operator", "namespaces": ["media-servers"], "allow_pvcs": "pvc-str", "reason": "not a list"},
+            {"role": "view", "namespaces": ["app-workloads"], "allow_pvcs": ["pvc-app-data"], "reason": "view with pvc"},
+            {"role": "jit-workload-operator", "namespaces": ["app-workloads"], "allow_pvcs": ["pvc--inject"], "reason": "double dash"},
+            {"role": "jit-workload-operator", "namespaces": ["app-workloads"], "allow_pvcs": ["*"], "reason": "wildcard"},
+            {"role": "jit-workload-operator", "namespaces": ["app-workloads"], "allow_pvcs": ["BadUpper"], "reason": "uppercase"},
+            {"role": "jit-workload-operator", "namespaces": ["app-workloads"], "allow_pvcs": ["../secret"], "reason": "path"},
+            {"role": "jit-workload-operator", "namespaces": ["app-workloads"], "allow_pvcs": "pvc-str", "reason": "not a list"},
             {
                 "role": "jit-workload-operator",
-                "namespaces": ["media-servers"],
+                "namespaces": ["app-workloads"],
                 "allow_pvcs": [f"pvc-{i}" for i in range(9)],
                 "reason": "too many pvcs",
             },
             {
                 "role": "jit-workload-operator",
-                "namespaces": ["media-servers"],
+                "namespaces": ["app-workloads"],
                 "allow_pvcs": ["a" * 50, "b" * 50, "c" * 50, "d" * 50, "e" * 50],
                 "reason": "sa exceeds 253 chars",
             },
@@ -619,16 +619,16 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
         # 2. Valid allow_pvcs passes validation, formats explicit phone prompt, and pins exact SA name
         valid_params = {
             "role": "jit-workload-operator",
-            "namespaces": ["media-servers"],
-            "allow_pvcs": ["pvc-bunkr-browser-data", "pvc-cache", "pvc-bunkr-browser-data"],
-            "reason": "Deploy bunkr-browser",
+            "namespaces": ["app-workloads"],
+            "allow_pvcs": ["pvc-app-data", "pvc-cache", "pvc-app-data"],
+            "reason": "Deploy sample-app",
         }
         self.assertTrue(k8s_mod.validate(valid_params, caller, self.config)[0])
 
         notif = k8s_mod.format_notification(valid_params, caller, "ABCD", "bastion", self.config)
         self.assertIn("+ PVC", notif.title)
-        self.assertIn("Allowed PVCs: pvc-bunkr-browser-data, pvc-cache", notif.message)
-        self.assertIn("PVCs: pvc-bunkr-browser-data, pvc-cache", notif.approved_message)
+        self.assertIn("Allowed PVCs: pvc-app-data, pvc-cache", notif.message)
+        self.assertIn("PVCs: pvc-app-data, pvc-cache", notif.approved_message)
 
         created_bodies = []
 
@@ -638,7 +638,7 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
                 return {"status": {"token": "jwt-pvc-pinned"}}
             return {}
 
-        expected_sa = "jit-oob-12345678aaaa--pvc--pvc-bunkr-browser-data--pvc--pvc-cache--end"
+        expected_sa = "jit-oob-12345678aaaa--pvc--pvc-app-data--pvc--pvc-cache--end"
         with patch("ha_oob_gate.modules.k8s_token.k8s_api_request", side_effect=fake_k8s_api):
             granted = k8s_mod.grant(
                 req_id="12345678-aaaa-4bbb-8ccc-1234567890ab",
@@ -648,19 +648,19 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
                 config=self.config,
             )
             self.assertEqual(granted["sa_name"], expected_sa)
-            self.assertEqual(granted["allowed_pvcs"], ["pvc-bunkr-browser-data", "pvc-cache"])
+            self.assertEqual(granted["allowed_pvcs"], ["pvc-app-data", "pvc-cache"])
             sa_post = [b for m, p, b in created_bodies if m == "POST" and p.endswith("/serviceaccounts")][0]
             self.assertEqual(sa_post["metadata"]["name"], expected_sa)
             self.assertEqual(
                 sa_post["metadata"]["annotations"]["oob.gate/allowed-pvcs"],
-                "pvc-bunkr-browser-data,pvc-cache",
+                "pvc-app-data,pvc-cache",
             )
 
             # Revoke deletes the exact encoded SA and RoleBinding
             k8s_mod.revoke("12345678-aaaa-4bbb-8ccc-1234567890ab", granted, self.config)
 
         delete_paths = [p for m, p, _ in created_bodies if m == "DELETE"]
-        self.assertTrue(any(f"/namespaces/media-servers/rolebindings/{expected_sa}" in p for p in delete_paths))
+        self.assertTrue(any(f"/namespaces/app-workloads/rolebindings/{expected_sa}" in p for p in delete_paths))
         self.assertTrue(any(f"/serviceaccounts/{expected_sa}" in p for p in delete_paths))
 
         # 3. Verify CEL exact-match predicate against prefix/suffix/unapproved/delimiter bypasses
@@ -674,16 +674,16 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
                 and f"--pvc--{claim}--" in user
             )
 
-        self.assertTrue(cel_allows_pvc(username, "pvc-bunkr-browser-data"))
+        self.assertTrue(cel_allows_pvc(username, "pvc-app-data"))
         self.assertTrue(cel_allows_pvc(username, "pvc-cache"))
-        self.assertFalse(cel_allows_pvc(username, "pvc-bunkr-browser"))
-        self.assertFalse(cel_allows_pvc(username, "bunkr-browser-data"))
-        self.assertFalse(cel_allows_pvc(username, "pvc-smb-plex-media"))
+        self.assertFalse(cel_allows_pvc(username, "pvc-app"))
+        self.assertFalse(cel_allows_pvc(username, "app-data"))
+        self.assertFalse(cel_allows_pvc(username, "pvc-shared-media"))
         self.assertFalse(cel_allows_pvc(username, "pvc"))
         self.assertFalse(cel_allows_pvc(username, "end"))
-        self.assertFalse(cel_allows_pvc(username, "pvc-bunkr-browser-data--pvc--pvc-cache"))
-        self.assertFalse(cel_allows_pvc("system:serviceaccount:jit-system:jit-oob-12345678aaaa", "pvc-bunkr-browser-data"))
-        self.assertFalse(cel_allows_pvc("system:serviceaccount:llm-games:svc-agy", "pvc-bunkr-browser-data"))
+        self.assertFalse(cel_allows_pvc(username, "pvc-app-data--pvc--pvc-cache"))
+        self.assertFalse(cel_allows_pvc("system:serviceaccount:jit-system:jit-oob-12345678aaaa", "pvc-app-data"))
+        self.assertFalse(cel_allows_pvc("system:serviceaccount:app-workloads:ai-agent", "pvc-app-data"))
 
     def test_lease_eviction_and_audit_redaction_of_arbitrary_secret_keys(self) -> None:
         # 1. Lease capacity eviction revokes oldest lease outside engine.lock
@@ -860,7 +860,7 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
             with patch("ha_oob_gate.modules.github_token._github_api_request", side_effect=fake_gh_full):
                 res = gh_engine.submit_and_wait(
                     "github_token",
-                    {"repo": "locklabs/bunkr-browser", "permission": "read", "reason": "check CI"},
+                    {"repo": "example-org/sample-app", "permission": "read", "reason": "check CI"},
                     caller,
                     wait_seconds=0,
                 )
@@ -898,13 +898,13 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
             with patch("ha_oob_gate.modules.github_token._github_api_request", side_effect=fake_gh_legacy_app):
                 res_r = gh_engine.submit_and_wait(
                     "github_token",
-                    {"repo": "locklabs/bunkr-browser", "permission": "read", "reason": "legacy read"},
+                    {"repo": "example-org/sample-app", "permission": "read", "reason": "legacy read"},
                     caller,
                     wait_seconds=0,
                 )
                 res_w = gh_engine.submit_and_wait(
                     "github_token",
-                    {"repo": "locklabs/bunkr-browser", "permission": "write", "reason": "legacy write"},
+                    {"repo": "example-org/sample-app", "permission": "write", "reason": "legacy write"},
                     caller,
                     wait_seconds=0,
                 )

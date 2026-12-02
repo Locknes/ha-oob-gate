@@ -198,7 +198,7 @@ class TestSelfUpdateModule(unittest.TestCase):
             if url.endswith("/commits/main"):
                 return 200, {
                     "sha": self.target_sha,
-                    "author": {"login": "Locknes"},
+                    "author": {"login": "maintainer"},
                     "commit": {"message": "feat(ha_api): safe log reader\n\nDetails"},
                     "files": [
                         {"filename": "ha_oob_gate/modules/ha_api.py", "additions": 295, "deletions": 1},

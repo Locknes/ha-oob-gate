@@ -4,8 +4,9 @@ mcp_server.py - Native Zero-Dependency JSON-RPC 2.0 MCP Server (stdio) for ha_oo
 Allows any MCP-compatible AI coding assistant (Claude Code, Cursor, Windsurf,
 Cline, Roo Code, OpenCode, Codex, Antigravity) to invoke Out-of-Band (OOB)
 elevation tools (`oob_sudo_batch`, `oob_k8s_token`, `oob_github_token`,
-`oob_ha_api`, `oob_ha_api_call`, `oob_secret_checkout`, `oob_confirm`,
-`oob_revoke`) natively over stdio without parsing CLI flags.
+`oob_github_create_repo`, `oob_github_set_tier`, `oob_ha_api`, `oob_ha_api_call`,
+`oob_secret_checkout`, `oob_confirm`, `oob_self_update`, `oob_revoke`) natively
+over stdio without parsing CLI flags.
 """
 
 from __future__ import annotations

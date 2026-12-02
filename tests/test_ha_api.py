@@ -245,7 +245,7 @@ class TestHaApiProxyModule(unittest.TestCase):
             "/api/hassio/supervisor/logs",
             "/api/hassio/host/logs",
             "/api/hassio/dns/logs",
-            "/api/hassio/addons/a0d7b954_nginxproxymanager/logs?lines=200",
+            "/api/hassio/addons/a1b2c3d4_example_proxy/logs?lines=200",
             "/api/hassio/addons/core_matter_server/logs",
         ]
         for path in allowed_reads:
@@ -257,9 +257,9 @@ class TestHaApiProxyModule(unittest.TestCase):
             ("DELETE", "/api/hassio/core/logs", None),
             ("GET", "/api/hassio/core/logs", {"unexpected": 1}),
             ("GET", "/api/hassio/core/logs/follow", None),
-            ("GET", "/api/hassio/addons/headscale/info", None),
-            ("GET", "/api/hassio/addons/headscale/options", None),
-            ("POST", "/api/hassio/addons/headscale/restart", {}),
+            ("GET", "/api/hassio/addons/example_addon/info", None),
+            ("GET", "/api/hassio/addons/example_addon/options", None),
+            ("POST", "/api/hassio/addons/example_addon/restart", {}),
             ("GET", "/api/hassio/backups", None),
             ("GET", "/api/hassio/ingress/panels", None),
             ("GET", "/api/HASSIO/core/logs", None),

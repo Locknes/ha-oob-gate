@@ -14,6 +14,7 @@ This repository provides **Out-of-Band (OOB) Authorization (`ha-oob-gate`)** for
    - `oob_ha_api_call(request_id, caller_nonce, path, method?, body?)` — Execute subsequent filtered Home Assistant API calls against an active `oob_ha_api` lease (`mode="lease"`) without re-prompting.
    - `oob_secret_checkout(key, reason)` — Check out a named secret from `/etc/ha-sudo/vault.json`.
    - `oob_confirm(summary, reason)` — Request a signed Yes/No human confirmation receipt.
+   - `oob_self_update(reason)` — Request a CI-verified self-update of the ha-oob-gate daemon from GitHub main on the dedicated `OOB GATE UPDATE` channel.
    - `oob_revoke(request_id, caller_nonce)` — Immediately revoke an active lease when finished.
 
 2. **CLI Fallback (`oob-auth`):**

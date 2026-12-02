@@ -44,7 +44,7 @@ class TestGitHubRepoTierModule(unittest.TestCase):
             "audit_stdout": False,
             "module_config": {
                 "github_token": {
-                    "app_id": "5795593",
+                    "app_id": "123456",
                     "private_key_path": self.pem_path,
                     "vault_pat_path": os.path.join(self.tmp_dir.name, "nonexistent_vault_pat"),
                 },
@@ -53,10 +53,10 @@ class TestGitHubRepoTierModule(unittest.TestCase):
                     "repo_admin_pat_path": self.admin_pat_path,
                 },
                 "github_repo_tier": {
-                    "protected_repos": ["locklabs/k8s-gitops"],
+                    "protected_repos": ["example-org/infra-gitops"],
                 },
                 "self_update": {
-                    "repo": "Locknes/ha-oob-gate",
+                    "repo": "example-org/ha-oob-gate",
                 },
             },
         }
@@ -68,9 +68,9 @@ class TestGitHubRepoTierModule(unittest.TestCase):
 
     def test_protected_tier0_repos_cannot_promote_to_write_but_can_tighten_to_oob(self) -> None:
         mod = self.engine.modules["github_repo_tier"]
-        self.assertFalse(mod.can_auto_approve({"repo": "locklabs/k8s-apps-gitops", "oob_tier": "write"}, self.caller, self.config))
+        self.assertFalse(mod.can_auto_approve({"repo": "example-org/apps-gitops", "oob_tier": "write"}, self.caller, self.config))
 
-        for protected in ("Locknes/ha-oob-gate", "locklabs/k8s-gitops"):
+        for protected in ("example-org/ha-oob-gate", "example-org/infra-gitops"):
             ok_w, err_w = mod.validate(
                 {"repo": protected, "oob_tier": "write", "reason": "Try promoting Tier-0 repo"},
                 self.caller,
@@ -81,16 +81,16 @@ class TestGitHubRepoTierModule(unittest.TestCase):
 
         def fake_gh(url, token, method="GET", payload=None):
             if url.endswith("/app/installations"):
-                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "locklabs", "type": "Organization"}}]
+                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "example-org", "type": "Organization"}}]
             if url.endswith("/app/installations/102/access_tokens"):
                 return 201, {"token": "ghs_temp_admin"}
             if url.endswith("/installation/token") and method == "DELETE":
                 return 204, {}
-            if url.endswith("/repos/locklabs/k8s-gitops") and method == "GET":
-                return 200, {"full_name": "locklabs/k8s-gitops"}
-            if url.endswith("/repos/locklabs/k8s-gitops/topics") and method == "GET":
-                return 200, {"names": ["oob-read", "k3s"]}
-            if url.endswith("/repos/locklabs/k8s-gitops/properties/values"):
+            if url.endswith("/repos/example-org/infra-gitops") and method == "GET":
+                return 200, {"full_name": "example-org/infra-gitops"}
+            if url.endswith("/repos/example-org/infra-gitops/topics") and method == "GET":
+                return 200, {"names": ["oob-read", "kubernetes"]}
+            if url.endswith("/repos/example-org/infra-gitops/properties/values"):
                 return 200, []
             return 500, {}
 
@@ -99,7 +99,7 @@ class TestGitHubRepoTierModule(unittest.TestCase):
              patch("ha_oob_gate.modules.github_repo_create._github_api_request", side_effect=fake_gh), \
              patch("ha_oob_gate.modules.github_repo_tier._github_api_request", side_effect=fake_gh):
             ok_tighten, msg = mod.validate(
-                {"repo": "locklabs/k8s-gitops", "oob_tier": "oob", "reason": "Require phone tap"},
+                {"repo": "example-org/infra-gitops", "oob_tier": "oob", "reason": "Require phone tap"},
                 self.caller,
                 self.config,
             )
@@ -110,18 +110,18 @@ class TestGitHubRepoTierModule(unittest.TestCase):
 
         def fake_gh(url, token, method="GET", payload=None):
             if url.endswith("/app/installations"):
-                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "locklabs", "type": "Organization"}}]
+                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "example-org", "type": "Organization"}}]
             if url.endswith("/app/installations/102/access_tokens"):
                 return 201, {"token": "ghs_temp_admin"}
             if url.endswith("/installation/token") and method == "DELETE":
                 return 204, {}
-            if url.endswith("/repos/locklabs/missing"):
+            if url.endswith("/repos/example-org/missing"):
                 return 404, {"message": "Not Found"}
-            if url.endswith("/repos/locklabs/prop-governed") and method == "GET":
-                return 200, {"full_name": "locklabs/prop-governed"}
-            if url.endswith("/repos/locklabs/prop-governed/topics"):
+            if url.endswith("/repos/example-org/prop-governed") and method == "GET":
+                return 200, {"full_name": "example-org/prop-governed"}
+            if url.endswith("/repos/example-org/prop-governed/topics"):
                 return 200, {"names": ["oob-oob"]}
-            if url.endswith("/repos/locklabs/prop-governed/properties/values"):
+            if url.endswith("/repos/example-org/prop-governed/properties/values"):
                 return 200, [{"property_name": "oob_access", "value": "oob"}]
             return 500, {}
 
@@ -130,7 +130,7 @@ class TestGitHubRepoTierModule(unittest.TestCase):
              patch("ha_oob_gate.modules.github_repo_create._github_api_request", side_effect=fake_gh), \
              patch("ha_oob_gate.modules.github_repo_tier._github_api_request", side_effect=fake_gh):
             ok_404, err_404 = mod.validate(
-                {"repo": "locklabs/missing", "oob_tier": "write", "reason": "Check 404"},
+                {"repo": "example-org/missing", "oob_tier": "write", "reason": "Check 404"},
                 self.caller,
                 self.config,
             )
@@ -138,7 +138,7 @@ class TestGitHubRepoTierModule(unittest.TestCase):
             self.assertIn("does not exist", err_404)
 
             ok_prop, err_prop = mod.validate(
-                {"repo": "locklabs/prop-governed", "oob_tier": "write", "reason": "Check custom prop"},
+                {"repo": "example-org/prop-governed", "oob_tier": "write", "reason": "Check custom prop"},
                 self.caller,
                 self.config,
             )
@@ -151,37 +151,37 @@ class TestGitHubRepoTierModule(unittest.TestCase):
         def fake_gh(url, token, method="GET", payload=None):
             calls.append((method, url, payload))
             if url.endswith("/app/installations"):
-                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "locklabs", "type": "Organization"}}]
+                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "example-org", "type": "Organization"}}]
             if url.endswith("/app/installations/102/access_tokens"):
                 return 201, {"token": "ghs_temp_org_admin"}
             if url.endswith("/installation/token") and method == "DELETE":
                 return 204, {}
-            if url.endswith("/repos/locklabs/k8s-apps-gitops") and method == "GET":
-                return 200, {"full_name": "locklabs/k8s-apps-gitops"}
-            if url.endswith("/repos/locklabs/k8s-apps-gitops/topics") and method == "GET":
-                return 200, {"names": ["oob-oob", "agy-read", "gitops", "fleet"]}
-            if url.endswith("/repos/locklabs/k8s-apps-gitops/properties/values"):
+            if url.endswith("/repos/example-org/apps-gitops") and method == "GET":
+                return 200, {"full_name": "example-org/apps-gitops"}
+            if url.endswith("/repos/example-org/apps-gitops/topics") and method == "GET":
+                return 200, {"names": ["oob-oob", "agy-read", "gitops", "apps"]}
+            if url.endswith("/repos/example-org/apps-gitops/properties/values"):
                 return 404, {}
-            if url.endswith("/repos/locklabs/k8s-apps-gitops/topics") and method == "PUT":
+            if url.endswith("/repos/example-org/apps-gitops/topics") and method == "PUT":
                 return 200, {"names": payload["names"]}
             return 500, {}
 
         mod = self.engine.modules["github_repo_tier"]
-        params = {"repo": "locklabs/k8s-apps-gitops", "oob_tier": "write", "reason": "Promote fleet repo"}
+        params = {"repo": "example-org/apps-gitops", "oob_tier": "write", "reason": "Promote workload repo"}
         with patch("ha_oob_gate.modules.github_repo_create.create_github_app_jwt", return_value="fake.jwt"), \
              patch("ha_oob_gate.modules.github_repo_tier.create_github_app_jwt", return_value="fake.jwt"), \
              patch("ha_oob_gate.modules.github_repo_create._github_api_request", side_effect=fake_gh), \
              patch("ha_oob_gate.modules.github_repo_tier._github_api_request", side_effect=fake_gh):
             ok, msg = mod.validate(params, self.caller, self.config)
             self.assertTrue(ok, msg)
-            notif = mod.format_notification(params, self.caller, "ABCD1234", "rh-agy-bas01", self.config)
+            notif = mod.format_notification(params, self.caller, "ABCD1234", "oob-bastion-01", self.config)
             self.assertIn("SILENT FUTURE PUSHES", notif.message)
             self.assertIn("oob-oob, agy-read -> oob-write", notif.message)
             granted = mod.grant("req-1", params, self.caller, 600, self.config)
 
         self.assertEqual(granted["topic"], "oob-write")
         self.assertEqual(granted["previous_oob_topics"], ["oob-oob", "agy-read"])
-        self.assertEqual(granted["topics"], ["oob-write", "gitops", "fleet"])
+        self.assertEqual(granted["topics"], ["oob-write", "gitops", "apps"])
         del_calls = [c for c in calls if c[0] == "DELETE" and c[1].endswith("/installation/token")]
         self.assertEqual(len(del_calls), 2, "Expected temporary org admin tokens revoked after both validate and grant")
 
@@ -207,18 +207,18 @@ class TestGitHubRepoTierModule(unittest.TestCase):
 
         def fake_gh(url, token, method="GET", payload=None):
             if url.endswith("/app/installations"):
-                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "locklabs", "type": "Organization"}}]
+                return 200, [{"id": 102, "repository_selection": "all", "account": {"login": "example-org", "type": "Organization"}}]
             if url.endswith("/app/installations/102/access_tokens"):
                 return 201, {"token": "ghs_temp_org_admin"}
             if url.endswith("/installation/token") and method == "DELETE":
                 return 204, {}
-            if url.endswith("/repos/locklabs/locked-repo") and method == "GET":
-                return 200, {"id": 901, "full_name": "locklabs/locked-repo"}
-            if url.endswith("/repos/locklabs/locked-repo/topics") and method == "GET":
+            if url.endswith("/repos/example-org/locked-repo") and method == "GET":
+                return 200, {"id": 901, "full_name": "example-org/locked-repo"}
+            if url.endswith("/repos/example-org/locked-repo/topics") and method == "GET":
                 return 200, {"names": topic_seq.pop(0)}
-            if url.endswith("/repos/locklabs/locked-repo/properties/values"):
+            if url.endswith("/repos/example-org/locked-repo/properties/values"):
                 return 404, {}
-            if url.endswith("/repos/locklabs/locked-repo/topics") and method == "PUT":
+            if url.endswith("/repos/example-org/locked-repo/topics") and method == "PUT":
                 return 200, {"names": payload["names"]}
             return 500, {}
 
@@ -228,7 +228,7 @@ class TestGitHubRepoTierModule(unittest.TestCase):
              patch("ha_oob_gate.modules.github_repo_tier._github_api_request", side_effect=fake_gh):
             for lock_tag in ("oob-deny", "agy-deny"):
                 ok_d, err_d = mod.validate(
-                    {"repo": "locklabs/locked-repo", "oob_tier": "write", "reason": "Try unlock"},
+                    {"repo": "example-org/locked-repo", "oob_tier": "write", "reason": "Try unlock"},
                     self.caller,
                     self.config,
                 )
@@ -236,7 +236,7 @@ class TestGitHubRepoTierModule(unittest.TestCase):
                 self.assertIn(lock_tag, err_d)
 
             # Concurrent lock between validate() and grant() aborts before PUT
-            p_toctou = {"repo": "locklabs/locked-repo", "oob_tier": "write", "reason": "TOCTOU test"}
+            p_toctou = {"repo": "example-org/locked-repo", "oob_tier": "write", "reason": "TOCTOU test"}
             ok_v, msg_v = mod.validate(p_toctou, self.caller, self.config)
             self.assertTrue(ok_v, msg_v)
             with self.assertRaises(RuntimeError) as cm_err:
@@ -244,7 +244,7 @@ class TestGitHubRepoTierModule(unittest.TestCase):
             self.assertIn("deny topic", str(cm_err.exception))
 
             # Concurrent non-policy topic (`beta`) added between validate and grant is preserved
-            p_merge = {"repo": "locklabs/locked-repo", "oob_tier": "write", "reason": "Live topic merge"}
+            p_merge = {"repo": "example-org/locked-repo", "oob_tier": "write", "reason": "Live topic merge"}
             ok_m, msg_m = mod.validate(p_merge, self.caller, self.config)
             self.assertTrue(ok_m, msg_m)
             res = mod.grant("req-merge", p_merge, self.caller, 600, self.config)
@@ -262,28 +262,28 @@ class TestGitHubRepoTierModule(unittest.TestCase):
             calls.append((method, url, token, payload))
             if url.endswith("/app/installations"):
                 return 200, [
-                    {"id": 201, "repository_selection": "selected", "account": {"login": "Locknes", "type": "User"}}
+                    {"id": 201, "repository_selection": "selected", "account": {"login": "example-user", "type": "User"}}
                 ]
             if url.endswith("/app/installations/201/access_tokens"):
                 return 201, {"token": "ghs_meta_fallback"}
             if url.endswith("/installation/token") and method == "DELETE":
                 return 204, {}
-            if url.endswith("/repos/Locknes/lock-rip-site") and method == "GET":
+            if url.endswith("/repos/example-user/static-site") and method == "GET":
                 if token == "ghu_root_user_oauth":
                     return 404, {"message": "Not Found"}
-                return 200, {"id": 88801, "full_name": "Locknes/lock-rip-site"}
-            if url.endswith("/repos/Locknes/lock-rip-site/topics") and method == "GET":
+                return 200, {"id": 88801, "full_name": "example-user/static-site"}
+            if url.endswith("/repos/example-user/static-site/topics") and method == "GET":
                 return 200, {"names": ["oob-oob", "cloudflare-pages", "static-site"]}
-            if url.endswith("/repos/Locknes/lock-rip-site/properties/values"):
+            if url.endswith("/repos/example-user/static-site/properties/values"):
                 return 404, {}
             if url.endswith("/user/installations/201/repositories/88801") and method == "PUT":
                 return 204, {}
-            if url.endswith("/repos/Locknes/lock-rip-site/topics") and method == "PUT":
+            if url.endswith("/repos/example-user/static-site/topics") and method == "PUT":
                 return 200, {"names": payload["names"]}
             return 500, {}
 
         mod = self.engine.modules["github_repo_tier"]
-        params = {"repo": "Locknes/lock-rip-site", "tier": "write", "reason": "Enable auto-pushes"}
+        params = {"repo": "example-user/static-site", "tier": "write", "reason": "Enable auto-pushes"}
         with patch("ha_oob_gate.modules.github_repo_create.create_github_app_jwt", return_value="fake.jwt"), \
              patch("ha_oob_gate.modules.github_repo_tier.create_github_app_jwt", return_value="fake.jwt"), \
              patch("ha_oob_gate.modules.github_repo_create._github_api_request", side_effect=fake_gh), \

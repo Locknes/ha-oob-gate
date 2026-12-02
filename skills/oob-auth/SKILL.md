@@ -1,12 +1,12 @@
 ---
 name: oob-auth
-description: Request Out-of-Band (OOB) privileged elevation via Home Assistant mobile push notifications (`sudo-batch`, `k8s-token`, `github-token`, `ha-api`, `confirm`, `secret-checkout`, `revoke`) or MCP tools (`oob_*`). Activate whenever a task requires root/sudo privileges, Kubernetes write access, GitHub repository tokens, Home Assistant API access, secret checkout, or human approval.
+description: Request Out-of-Band (OOB) privileged elevation via Home Assistant mobile push notifications (`sudo-batch`, `k8s-token`, `github-token`, `github-create-repo`, `github-set-tier`, `ha-api`, `confirm`, `secret-checkout`, `self-update`, `revoke`) or MCP tools (`oob_*`). Activate whenever a task requires root/sudo privileges, Kubernetes write access, GitHub repository tokens, Home Assistant API access, secret checkout, or human approval.
 ---
 
 # Out-of-Band (OOB) Privileged Elevation (`oob-auth`)
 
 This environment enforces **Out-of-Band (OOB) Authorization** via `ha-oob-gate`.
-Interactive `sudo` is blocked for autonomous agent accounts (`deny_pam_sudo`). Use either the **MCP tools** (`oob_sudo_batch`, `oob_k8s_token`, `oob_github_token`, `oob_ha_api`, `oob_ha_api_call`, `oob_secret_checkout`, `oob_confirm`, `oob_revoke`) when registered, or the **`oob-auth` CLI** below.
+Interactive `sudo` is blocked for autonomous agent accounts (`deny_pam_sudo`). Use either the **MCP tools** (`oob_sudo_batch`, `oob_k8s_token`, `oob_github_token`, `oob_github_create_repo`, `oob_github_set_tier`, `oob_ha_api`, `oob_ha_api_call`, `oob_secret_checkout`, `oob_confirm`, `oob_self_update`, `oob_revoke`) when registered, or the **`oob-auth` CLI** below.
 
 All `oob-auth` CLI subcommands emit human status banners on `stderr` and clean machine-consumable values on `stdout`.
 
@@ -53,9 +53,9 @@ To authorize mounting specific PersistentVolumeClaim(s) in a Pod/Deployment unde
 ```bash
 eval "$(oob-auth k8s-token \
   --role jit-workload-operator \
-  --namespaces media-servers \
+  --namespaces app-workloads \
   --allow-pvc pvc-app-data \
-  --reason "Deploy app with its Longhorn PVC")"
+  --reason "Deploy app with its data PVC")"
 ```
 
 ---
@@ -104,7 +104,7 @@ oob-auth ha-api --lease --scope read --method GET --path /api/states --reason "I
 # Subsequent calls within the 15-minute lease reuse it automatically without re-prompting:
 oob-auth ha-api --method GET --path /api/config
 oob-auth ha-api --method GET --path "/api/error_log?lines=500"
-oob-auth ha-api --method GET --path "/api/hassio/addons/a0d7b954_nginxproxymanager/logs?lines=200"
+oob-auth ha-api --method GET --path "/api/hassio/addons/<addon_slug>/logs?lines=200"
 
 # Request a single scoped admin call (requires explicit --domains):
 oob-auth ha-api --single --scope admin --domains light switch \

@@ -45,14 +45,14 @@ DEFAULT_API_URL = "https://api.github.com"
 
 
 def build_app_manifest(
-    app_name: str = "locklab-oob-gate",
+    app_name: str = "ha-oob-gate",
     homepage_url: str = "https://github.com/Locknes/ha-oob-gate",
     redirect_url: str = "http://127.0.0.1:8788/callback",
     role: str = "token-broker",
 ) -> Dict[str, Any]:
     """Return a GitHub App Manifest dictionary for `token-broker` or isolated `repo-creator`."""
     if role == "repo-creator":
-        effective_name = "locklab-repo-creator" if app_name == "locklab-oob-gate" else app_name
+        effective_name = "ha-oob-repo-creator" if app_name == "ha-oob-gate" else app_name
         perms = {
             "administration": "write",
             "metadata": "read",
@@ -78,7 +78,7 @@ def build_app_manifest(
 
 
 def render_manifest_html(
-    app_name: str = "locklab-oob-gate",
+    app_name: str = "ha-oob-gate",
     homepage_url: str = "https://github.com/Locknes/ha-oob-gate",
     redirect_url: str = "http://127.0.0.1:8788/callback",
     role: str = "token-broker",
@@ -117,7 +117,7 @@ def render_manifest_html(
 <body>
   <div class="card">
     <h2>1-Click GitHub App Setup (<code>{html.escape(disp_name)}</code>)</h2>
-    <p>This registers a <strong>public: true</strong> GitHub App (for <code>Locknes</code> and <code>locklabs</code>) with {perm_desc}</p>
+    <p>This registers a <strong>public: true</strong> GitHub App (for your personal and/or organization accounts) with {perm_desc}</p>
     <form action="https://github.com/settings/apps/new" method="post">
       <input type="hidden" name="manifest" value="{escaped_manifest}">
       <button type="submit">Create GitHub App on GitHub &rarr;</button>
@@ -188,14 +188,14 @@ def update_github_app_config(
 
     if legacy_http_callback:
         cfg.setdefault("k8s_apiserver", "https://192.0.2.50:6443")
-        cfg.setdefault("k8s_jit_sa_prefix", "jit-agy-")
-        cfg.setdefault("k8s_label_domain", "jit.homelab")
+        cfg.setdefault("k8s_jit_sa_prefix", "jit-oob-")
+        cfg.setdefault("k8s_label_domain", "oob.gate")
 
     mod_cfg = cfg.setdefault("module_config", {})
     gh_cfg = mod_cfg.setdefault("github_token", {})
     gh_cfg["app_id"] = str(app_id).strip()
     # Keep installation_id empty so ha-oob-gate dynamically queries GET /repos/{owner}/{repo}/installation
-    # across personal (Locknes) and organization (locklabs) installations.
+    # across personal and organization installations.
     gh_cfg["installation_id"] = ""
     gh_cfg["private_key_path"] = str(private_key_path)
     gh_cfg["default_repo_policy"] = default_repo_policy
@@ -409,6 +409,11 @@ def main(argv: List[str] | None = None) -> int:
         help="Write a 1-click GitHub App Manifest registration HTML file to the given path and exit",
     )
     parser.add_argument(
+        "--app-name",
+        default="ha-oob-gate",
+        help="GitHub App display name for --write-manifest-html (defaults to ha-oob-gate / ha-oob-repo-creator)",
+    )
+    parser.add_argument(
         "--authorize-user",
         action="store_true",
         help="Run OAuth Device Flow using the configured GitHub App to authorize personal-account repo creation",
@@ -432,7 +437,7 @@ def main(argv: List[str] | None = None) -> int:
 
     if args.write_manifest_html:
         out_path = Path(args.write_manifest_html)
-        out_path.write_text(render_manifest_html(role=args.role), encoding="utf-8")
+        out_path.write_text(render_manifest_html(app_name=args.app_name, role=args.role), encoding="utf-8")
         print(f"[setup-github-app] Wrote 1-click GitHub App Manifest launcher ({args.role}) to {out_path}")
         return 0
 
@@ -518,7 +523,7 @@ def main(argv: List[str] | None = None) -> int:
         print(f"[setup-github-app] 📦 Currently installed on accounts: {', '.join(installed_accounts)}")
     else:
         print("[setup-github-app] ⚠️  Not installed on any accounts yet!")
-    print(f"[setup-github-app] 👉 Install on both Locknes & locklabs at: https://github.com/apps/{slug}/installations/new")
+    print(f"[setup-github-app] 👉 Install on your personal and/or organization account(s) at: https://github.com/apps/{slug}/installations/new")
 
     if args.restart:
         subprocess.run(["systemctl", "restart", "ha-sudo-gate.service"], check=True)

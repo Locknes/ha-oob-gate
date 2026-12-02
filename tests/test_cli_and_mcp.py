@@ -104,7 +104,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         init_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.config)
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "ha-oob-gate")
         self.assertEqual(init_resp["result"]["serverInfo"]["version"], __version__)
-        self.assertEqual(__version__, "5.5.1")
+        self.assertEqual(__version__, "5.5.2")
 
         list_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, self.config)
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}
@@ -315,15 +315,23 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         self.assertEqual(cfg["module_config"]["github_token"]["app_id"], "123456")
         self.assertEqual(cfg["module_config"]["github_token"]["installation_id"], "")
         self.assertEqual(cfg["module_config"]["github_token"]["default_repo_policy"], "oob")
-        self.assertIn("https://github.com/settings/apps/new", render_manifest_html())
+        manifest_html = render_manifest_html()
+        self.assertIn("https://github.com/settings/apps/new", manifest_html)
+        self.assertNotIn("lock" + "lab", manifest_html.lower())
 
     def test_github_workflows_cli_mcp_manifest_and_blueprint_group_fix(self) -> None:
         import ha_oob_gate.cli as cli_mod
         from ha_oob_gate.setup_github_app import build_app_manifest
 
-        # 1. Manifest grants workflows: write + actions/checks: read to token-broker, never to repo-creator
-        broker_perms = build_app_manifest(role="token-broker")["default_permissions"]
-        creator_perms = build_app_manifest(role="repo-creator")["default_permissions"]
+        # 1. Manifest uses generic names and grants workflows: write + actions/checks: read to token-broker, never to repo-creator
+        broker_manifest = build_app_manifest(role="token-broker")
+        creator_manifest = build_app_manifest(role="repo-creator")
+        custom_creator_manifest = build_app_manifest(app_name="custom-gate", role="repo-creator")
+        self.assertEqual(broker_manifest["name"], "ha-oob-gate")
+        self.assertEqual(creator_manifest["name"], "ha-oob-repo-creator")
+        self.assertEqual(custom_creator_manifest["name"], "custom-gate")
+        broker_perms = broker_manifest["default_permissions"]
+        creator_perms = creator_manifest["default_permissions"]
         self.assertEqual(broker_perms.get("workflows"), "write")
         self.assertEqual(broker_perms.get("actions"), "read")
         self.assertEqual(broker_perms.get("checks"), "read")
@@ -352,7 +360,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                             cli_mod.main([
                                 "github-token",
                                 "--repo",
-                                "Locknes/absorb",
+                                "example-owner/sample-app",
                                 "--permission",
                                 "write",
                                 "--workflows",
@@ -374,7 +382,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                 "params": {
                     "name": "oob_github_token",
                     "arguments": {
-                        "repo": "Locknes/absorb",
+                        "repo": "example-owner/sample-app",
                         "permission": "write",
                         "workflows": True,
                         "reason": "Add CI workflow",
@@ -444,7 +452,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                             "--role",
                             "jit-workload-operator",
                             "--namespaces",
-                            "media-servers",
+                            "app-workloads",
                             "--allow-pvc",
                             "pvc-a",
                             "--allow-pvc",
@@ -466,9 +474,9 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                     "name": "oob_k8s_token",
                     "arguments": {
                         "role": "jit-workload-operator",
-                        "namespaces": ["media-servers"],
-                        "allow_pvcs": ["pvc-bunkr-browser-data"],
-                        "reason": "Deploy bunkr-browser",
+                        "namespaces": ["app-workloads"],
+                        "allow_pvcs": ["pvc-app-data"],
+                        "reason": "Deploy sample-app",
                     },
                 },
             },
@@ -476,7 +484,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
             socket_requester=lambda s, p, t: (seen_mcp.append(p) or {"status": "approved", "token": "jwt-mcp"}),
         )
         self.assertFalse(mcp_resp["result"]["isError"])
-        self.assertEqual(seen_mcp[-1]["params"]["allow_pvcs"], ["pvc-bunkr-browser-data"])
+        self.assertEqual(seen_mcp[-1]["params"]["allow_pvcs"], ["pvc-app-data"])
 
     def test_github_set_tier_cli_and_mcp_forwarding(self) -> None:
         import ha_oob_gate.cli as cli_mod
@@ -487,11 +495,11 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
             seen_cli.append(payload)
             return {
                 "status": "approved",
-                "repo": "locklabs/k8s-apps-gitops",
+                "repo": "example-org/workload-gitops",
                 "oob_tier": "write",
                 "topic": "oob-write",
                 "previous_oob_topics": ["oob-oob"],
-                "topics": ["oob-write", "fleet"],
+                "topics": ["oob-write", "gitops"],
             }
 
         with patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.runtime_dir}, clear=False):
@@ -503,11 +511,11 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                             cli_mod.main([
                                 "github-set-tier",
                                 "--repo",
-                                "locklabs/k8s-apps-gitops",
+                                "example-org/workload-gitops",
                                 "--oob-tier",
                                 "write",
                                 "--reason",
-                                "Promote central workload Fleet repo",
+                                "Promote workload GitOps repo",
                             ])
                         self.assertEqual(cm.exception.code, 0)
         self.assertEqual(out_gh.getvalue(), "oob-write\n")
@@ -524,7 +532,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                 "params": {
                     "name": "oob_github_set_tier",
                     "arguments": {
-                        "repo": "locklabs/k8s-apps-gitops",
+                        "repo": "example-org/workload-gitops",
                         "oob_tier": "write",
                         "reason": "Promote repo via MCP",
                     },
@@ -533,7 +541,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
             self.config,
             socket_requester=lambda s, p, t: (
                 seen_mcp.append(p)
-                or {"status": "approved", "repo": "locklabs/k8s-apps-gitops", "topic": "oob-write"}
+                or {"status": "approved", "repo": "example-org/workload-gitops", "topic": "oob-write"}
             ),
         )
         self.assertFalse(mcp_resp["result"]["isError"])
@@ -551,7 +559,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                         seen_alias_cli.append(payload)
                         or {
                             "status": "approved",
-                            "repo": "Locknes/lock-rip-site",
+                            "repo": "example-owner/static-site",
                             "oob_tier": "write",
                             "topic": "oob-write",
                             "previous_oob_topics": ["oob-oob"],
@@ -564,7 +572,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                             cli_mod.main([
                                 "github-repo-tier",
                                 "--repo",
-                                "Locknes/lock-rip-site",
+                                "example-owner/static-site",
                                 "--tier",
                                 "write",
                                 "--reason",
@@ -584,7 +592,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                 "params": {
                     "name": "oob_github_repo_tier",
                     "arguments": {
-                        "repo": "Locknes/lock-rip-site",
+                        "repo": "example-owner/static-site",
                         "tier": "write",
                         "reason": "MCP alias test",
                     },
@@ -593,7 +601,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
             self.config,
             socket_requester=lambda s, p, t: (
                 seen_alias_mcp.append(p)
-                or {"status": "approved", "repo": "Locknes/lock-rip-site", "topic": "oob-write"}
+                or {"status": "approved", "repo": "example-owner/static-site", "topic": "oob-write"}
             ),
         )
         self.assertFalse(mcp_al_resp["result"]["isError"])
