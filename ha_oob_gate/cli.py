@@ -480,11 +480,16 @@ def _save_k8s_lease(
 
 
 def cmd_k8s_token(args: argparse.Namespace, config: Dict[str, Any]) -> None:
+    namespaces = (
+        list(args.namespaces)
+        if args.namespaces is not None
+        else (["fleet-local"] if args.role == "jit-fleet-reconciler" else ["default"])
+    )
     allow_pvcs = list(getattr(args, "allow_pvc", None) or [])
     pvc_note = f" (allow PVCs: {', '.join(allow_pvcs)})" if allow_pvcs else ""
     req_params: Dict[str, Any] = {
         "role": args.role,
-        "namespaces": args.namespaces,
+        "namespaces": namespaces,
         "reason": args.reason,
     }
     if allow_pvcs:
@@ -492,7 +497,7 @@ def cmd_k8s_token(args: argparse.Namespace, config: Dict[str, Any]) -> None:
 
     if not args.broker_url and os.path.exists(config["socket_path"]):
         sys.stderr.write(
-            f"[oob-auth] 📱 Requesting mobile approval for K8s role '{args.role}' in {args.namespaces}{pvc_note}...\n"
+            f"[oob-auth] 📱 Requesting mobile approval for K8s role '{args.role}' in {namespaces}{pvc_note}...\n"
         )
         sys.stderr.flush()
         resp = send_unix_socket_request(
@@ -548,7 +553,7 @@ def cmd_k8s_token(args: argparse.Namespace, config: Dict[str, Any]) -> None:
     caller_nonce = init_data["caller_nonce"]
     verify_code = init_data["verify_code"]
     sys.stderr.write(f"[oob-auth] 📱 Approval requested! Verification Code: [{verify_code}] (Request ID: {req_id})\n")
-    sys.stderr.write(f"[oob-auth]    Role: {args.role} | Namespaces: {', '.join(args.namespaces)}\n")
+    sys.stderr.write(f"[oob-auth]    Role: {args.role} | Namespaces: {', '.join(namespaces)}\n")
     sys.stderr.write("[oob-auth]    Waiting for mobile approval via Home Assistant...\n")
     sys.stderr.flush()
 
@@ -1056,9 +1061,9 @@ def main(argv: Optional[list[str]] = None) -> None:
         p_k8s.add_argument(
             "--role",
             default="jit-workload-operator",
-            choices=["view", "jit-workload-operator", "jit-storage-operator"],
+            choices=["view", "jit-workload-operator", "jit-storage-operator", "jit-fleet-reconciler"],
         )
-        p_k8s.add_argument("--namespaces", nargs="+", default=["default"])
+        p_k8s.add_argument("--namespaces", nargs="+", default=None)
         p_k8s.add_argument(
             "--allow-pvc",
             action="extend",

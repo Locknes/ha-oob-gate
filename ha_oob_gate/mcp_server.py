@@ -45,14 +45,13 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "role": {
                     "type": "string",
-                    "enum": ["view", "jit-workload-operator", "jit-storage-operator"],
+                    "enum": ["view", "jit-workload-operator", "jit-storage-operator", "jit-fleet-reconciler"],
                     "default": "jit-workload-operator",
                 },
                 "namespaces": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "default": ["default"],
-                    "description": "Target Kubernetes namespaces (e.g. ['default'])",
+                    "description": "Target Kubernetes namespaces (defaults to ['fleet-local'] for jit-fleet-reconciler, otherwise ['default'])",
                 },
                 "allow_pvcs": {
                     "type": "array",
@@ -304,6 +303,13 @@ def dispatch_mcp_tool_call(
         "reason": arguments.get("reason", ""),
     }
 
+    k8s_role = arguments.get("role", "jit-workload-operator")
+    k8s_namespaces = (
+        arguments["namespaces"]
+        if "namespaces" in arguments and arguments["namespaces"] is not None
+        else (["fleet-local"] if k8s_role == "jit-fleet-reconciler" else ["default"])
+    )
+
     module_map = {
         "oob_sudo_batch": (
             "sudo_batch",
@@ -316,8 +322,8 @@ def dispatch_mcp_tool_call(
         "oob_k8s_token": (
             "k8s_token",
             {
-                "role": arguments.get("role", "jit-workload-operator"),
-                "namespaces": arguments.get("namespaces", ["default"]),
+                "role": k8s_role,
+                "namespaces": k8s_namespaces,
                 "allow_pvcs": arguments.get("allow_pvcs", []),
                 "reason": arguments.get("reason", ""),
             },

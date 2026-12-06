@@ -46,7 +46,7 @@ kubectl --token="$K8S_JIT_TOKEN" -n default get pods
 oob-auth revoke
 ```
 
-Allowed roles: `view`, `jit-workload-operator`, `jit-storage-operator`.
+Allowed roles: `view`, `jit-workload-operator`, `jit-storage-operator`, `jit-fleet-reconciler` (`fleet-local` only).
 
 To authorize mounting specific PersistentVolumeClaim(s) in a Pod/Deployment under `jit-security-guardrails` CEL validation, pass `--allow-pvc <claimName>` (repeatable; displayed explicitly on the mobile approval push and encoded into the ephemeral ServiceAccount name):
 
@@ -56,6 +56,18 @@ eval "$(oob-auth k8s-token \
   --namespaces app-workloads \
   --allow-pvc pvc-app-data \
   --reason "Deploy app with its data PVC")"
+```
+
+To reconcile CEL-caged Rancher Fleet `GitRepo` paths or trigger a sync after merging a GitOps PR (strictly scoped to `fleet-local`):
+
+```bash
+eval "$(oob-auth k8s-token \
+  --role jit-fleet-reconciler \
+  --namespaces fleet-local \
+  --reason "Update GitRepo/k8s-gitops paths and trigger Fleet reconciliation")"
+
+kubectl --token="$K8S_JIT_TOKEN" apply -f clusters/homelab-k3s/gitrepo.yaml
+oob-auth revoke
 ```
 
 ---

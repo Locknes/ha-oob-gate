@@ -28,6 +28,14 @@ data:
   allowedHostPaths: ""
   # Set to "true" only if JIT storage operators are explicitly permitted to create/modify cluster-scoped PVs
   allowPersistentVolumeCreate: "false"
+  # Optional Rancher Fleet GitRepo reconciliation settings for jit-fleet-reconciler
+  # (empty fleetAllowedRepo = all fleet.cattle.io GitRepo mutations denied fail-closed)
+  fleetNamespace: "fleet-local"
+  fleetGitRepoName: "k8s-gitops"
+  fleetAllowedRepo: ""
+  fleetAllowedBranch: "main"
+  fleetClientSecretName: "github-deploy-key"
+  fleetForbiddenPaths: "infrastructure/security/jit-guardrails,infrastructure/security/fleet-app-guardrails"
 ---
 # ==============================================================================
 # 1. API-SERVER-LEVEL GUARDRAILS (ValidatingAdmissionPolicy - Kubernetes v1.30+ CEL)
@@ -88,6 +96,36 @@ spec:
       expression: >-
         params != null && has(params.data) && "allowPersistentVolumeCreate" in params.data &&
         params.data["allowPersistentVolumeCreate"].trim().lowerAscii() == "true"
+    - name: fleetNs
+      expression: >-
+        params != null && has(params.data) && "fleetNamespace" in params.data && params.data["fleetNamespace"].trim() != ""
+        ? params.data["fleetNamespace"].trim()
+        : "fleet-local"
+    - name: fleetGitRepoName
+      expression: >-
+        params != null && has(params.data) && "fleetGitRepoName" in params.data && params.data["fleetGitRepoName"].trim() != ""
+        ? params.data["fleetGitRepoName"].trim()
+        : "k8s-gitops"
+    - name: fleetAllowedRepo
+      expression: >-
+        params != null && has(params.data) && "fleetAllowedRepo" in params.data
+        ? params.data["fleetAllowedRepo"].trim()
+        : ""
+    - name: fleetAllowedBranch
+      expression: >-
+        params != null && has(params.data) && "fleetAllowedBranch" in params.data && params.data["fleetAllowedBranch"].trim() != ""
+        ? params.data["fleetAllowedBranch"].trim()
+        : "main"
+    - name: fleetClientSecret
+      expression: >-
+        params != null && has(params.data) && "fleetClientSecretName" in params.data && params.data["fleetClientSecretName"].trim() != ""
+        ? params.data["fleetClientSecretName"].trim()
+        : "github-deploy-key"
+    - name: fleetForbiddenPaths
+      expression: >-
+        params != null && has(params.data) && "fleetForbiddenPaths" in params.data && params.data["fleetForbiddenPaths"].trim() != ""
+        ? params.data["fleetForbiddenPaths"].split(",").map(s, s.trim()).filter(s, s != "")
+        : []
     - name: podSpec
       expression: >-
         request.operation == "DELETE" || request.?subResource.orValue("") in ["status", "scale", "log"]
@@ -107,12 +145,22 @@ spec:
         ? []
         : variables.podSpec.containers + variables.podSpec.?initContainers.orValue([])
   validations:
-    # 1. Never allow touching protected system namespaces
+    # 1. Never allow touching protected system namespaces (except ephemeral JIT Fleet GitRepo updates in fleetNs)
     - expression: >-
         !variables.isGovernedCaller ||
         (
-          !(request.?namespace.orValue("") in ["jit-system", "kube-system", "kube-public", "kube-node-lease"]) &&
-          !(request.?namespace.orValue("") in variables.extraProtectedNs)
+          !(request.?namespace.orValue("") in ["jit-system", "kube-system", "kube-public", "kube-node-lease", "cattle-system", "cattle-fleet-system", "cattle-fleet-local-system"]) &&
+          !(request.?namespace.orValue("") in variables.extraProtectedNs) &&
+          (
+            request.?namespace.orValue("") != variables.fleetNs ||
+            (
+              request.userInfo.username.startsWith(variables.jitPrefix) &&
+              request.resource.group == "fleet.cattle.io" &&
+              request.resource.resource == "gitrepos" &&
+              request.operation == "UPDATE" &&
+              request.?subResource.orValue("") == ""
+            )
+          )
         )
       message: "JIT Guardrail: Modifying resources in protected control-plane/system namespaces is forbidden."
 
@@ -196,6 +244,52 @@ spec:
         request.operation == "DELETE" ||
         object.spec.?externalIPs.orValue([]).size() == 0
       message: "JIT Guardrail: Services may not specify externalIPs to prevent cluster/LAN traffic interception."
+
+    # 7. Cage Rancher Fleet mutations strictly to pinned GitRepo path/sync updates inside fleetNs
+    - expression: >-
+        !variables.isGovernedCaller ||
+        request.resource.group != "fleet.cattle.io" ||
+        (
+          variables.fleetAllowedRepo != "" &&
+          request.userInfo.username.startsWith(variables.jitPrefix) &&
+          request.resource.resource == "gitrepos" &&
+          request.operation == "UPDATE" &&
+          request.?subResource.orValue("") == "" &&
+          request.?namespace.orValue("") == variables.fleetNs &&
+          object.metadata.namespace == variables.fleetNs &&
+          object.metadata.name == variables.fleetGitRepoName &&
+          object.metadata.?ownerReferences.orValue([]).size() == 0 &&
+          object.spec.?repo.orValue("") == variables.fleetAllowedRepo &&
+          object.spec.?branch.orValue("") == variables.fleetAllowedBranch &&
+          object.spec.?revision.orValue("") == "" &&
+          object.spec.?clientSecretName.orValue("") == variables.fleetClientSecret &&
+          object.spec.?serviceAccount.orValue("") == "" &&
+          object.spec.?targetNamespace.orValue("") == "" &&
+          object.spec.?bundles.orValue([]).size() == 0 &&
+          object.spec.?targets.orValue([]).size() == 0 &&
+          object.spec.?caBundle.orValue("") == "" &&
+          object.spec.?insecureSkipTLSVerify.orValue(false) == false &&
+          object.spec.?helmSecretName.orValue("") == "" &&
+          object.spec.?helmSecretNameForPaths.orValue("") == "" &&
+          object.spec.?helmRepoURLRegex.orValue("") == "" &&
+          object.spec.?ociRegistrySecret.orValue("") == "" &&
+          object.spec.?webhookSecret.orValue("") == "" &&
+          !has(object.spec.imageScanCommit) &&
+          object.spec.?imageScanInterval.orValue("") == "" &&
+          object.spec.?deleteNamespace.orValue(false) == false &&
+          object.spec.?disablePolling.orValue(false) == false &&
+          object.spec.?paused.orValue(false) == false &&
+          has(object.spec.paths) &&
+          object.spec.paths.size() > 0 &&
+          object.spec.paths.all(p,
+            p.matches("^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$") &&
+            !p.split("/").exists(seg, seg in [".", ".."]) &&
+            variables.fleetForbiddenPaths.all(f,
+              p != f && !p.startsWith(f + "/") && !f.startsWith(p + "/")
+            )
+          )
+        )
+      message: "JIT Guardrail: Fleet mutations are restricted to pinned GitRepo path/sync updates excluding forbidden guardrail directories."
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -253,6 +347,29 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses", "volumeattachments"]
     verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: jit-fleet-reconciler
+rules:
+  - apiGroups: ["fleet.cattle.io"]
+    resources:
+      - gitrepos
+      - gitrepos/status
+      - bundles
+      - bundles/status
+      - bundledeployments
+      - bundledeployments/status
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["fleet.cattle.io"]
+    resources: ["gitrepos"]
+    resourceNames:
+      - "k8s-gitops"
+    verbs: ["update", "patch"]
 ---
 # ==============================================================================
 # 3. BROKER SERVICE ACCOUNT, TOKEN SECRET & SCOPED RBAC (No cluster-admin!)
@@ -317,6 +434,7 @@ rules:
       - "view"
       - "jit-workload-operator"
       - "jit-storage-operator"
+      - "jit-fleet-reconciler"
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
