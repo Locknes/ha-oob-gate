@@ -104,7 +104,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         init_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.config)
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "ha-oob-gate")
         self.assertEqual(init_resp["result"]["serverInfo"]["version"], __version__)
-        self.assertEqual(__version__, "5.5.2")
+        self.assertEqual(__version__, "5.6.0")
 
         list_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, self.config)
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}
@@ -607,6 +607,77 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         self.assertFalse(mcp_al_resp["result"]["isError"])
         self.assertEqual(seen_alias_mcp[-1]["module"], "github_repo_tier")
         self.assertEqual(seen_alias_mcp[-1]["params"]["oob_tier"], "write")
+
+    def test_k8s_token_jit_fleet_reconciler_cli_and_mcp_defaults(self) -> None:
+        import ha_oob_gate.cli as cli_mod
+
+        seen_cli = []
+
+        def fake_sock(sock_path, payload, timeout):
+            seen_cli.append(payload)
+            return {
+                "status": "approved",
+                "request_id": "req-k8s-fleet-1",
+                "caller_nonce": "cnonce-k8s-fleet-1",
+                "token": "eyJhbGciOiJSUzI1NiJ9.fleet.jwt",
+                "service_account": "jit-system:jit-oob-fleet1",
+                "expires_at": "2026-12-06T19:00:00Z",
+            }
+
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.runtime_dir}, clear=False):
+            with patch("ha_oob_gate.cli.load_config", return_value=self.config):
+                out_cli, err_cli = io.StringIO(), io.StringIO()
+                with patch("ha_oob_gate.cli.send_unix_socket_request", side_effect=fake_sock):
+                    with redirect_stdout(out_cli), redirect_stderr(err_cli):
+                        cli_mod.main([
+                            "k8s-token",
+                            "--role",
+                            "jit-fleet-reconciler",
+                            "--reason",
+                            "Reconcile Fleet bundles",
+                        ])
+        self.assertEqual(out_cli.getvalue(), "export K8S_JIT_TOKEN=eyJhbGciOiJSUzI1NiJ9.fleet.jwt\n")
+        self.assertEqual(seen_cli[-1]["params"]["role"], "jit-fleet-reconciler")
+        self.assertEqual(seen_cli[-1]["params"]["namespaces"], ["fleet-local"])
+
+        seen_mcp = []
+        mcp_fleet = handle_mcp_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {
+                    "name": "oob_k8s_token",
+                    "arguments": {
+                        "role": "jit-fleet-reconciler",
+                        "reason": "Reconcile Fleet via MCP",
+                    },
+                },
+            },
+            self.config,
+            socket_requester=lambda s, p, t: (seen_mcp.append(p) or {"status": "approved", "token": "jwt-fleet-mcp"}),
+        )
+        self.assertFalse(mcp_fleet["result"]["isError"])
+        self.assertEqual(seen_mcp[-1]["params"]["namespaces"], ["fleet-local"])
+
+        mcp_default = handle_mcp_jsonrpc_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {
+                    "name": "oob_k8s_token",
+                    "arguments": {
+                        "reason": "Default workload role",
+                    },
+                },
+            },
+            self.config,
+            socket_requester=lambda s, p, t: (seen_mcp.append(p) or {"status": "approved", "token": "jwt-default-mcp"}),
+        )
+        self.assertFalse(mcp_default["result"]["isError"])
+        self.assertEqual(seen_mcp[-1]["params"]["role"], "jit-workload-operator")
+        self.assertEqual(seen_mcp[-1]["params"]["namespaces"], ["default"])
 
 
 if __name__ == "__main__":

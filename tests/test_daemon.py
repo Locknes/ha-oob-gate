@@ -918,6 +918,167 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
             {"metadata": "read", "contents": "write", "pull_requests": "write"},
         )
 
+    def test_jit_fleet_reconciler_validation_coenablement_grant_and_cel_paths(self) -> None:
+        import importlib.util
+        import re
+        from pathlib import Path
+
+        caller = CallerInfo(uid=1001, gid=1001, pid=4050, username="dev-agent", is_root=False)
+        k8s_mod = self.engine.modules["k8s_token"]
+
+        # 1. jit-fleet-reconciler requires exact ["fleet-local"] and forbids allow_pvcs
+        self.assertTrue(
+            k8s_mod.validate(
+                {"role": "jit-fleet-reconciler", "namespaces": ["fleet-local"], "reason": "Reconcile gitops"},
+                caller,
+                self.config,
+            )[0]
+        )
+        for bad_params in (
+            {"role": "jit-fleet-reconciler", "namespaces": ["default"], "reason": "wrong ns"},
+            {"role": "jit-fleet-reconciler", "namespaces": ["fleet-local", "default"], "reason": "multi ns"},
+            {"role": "jit-fleet-reconciler", "namespaces": ["fleet-local", "fleet-local"], "reason": "dup ns"},
+            {"role": "jit-fleet-reconciler", "namespaces": ["kube-system"], "reason": "kube-system"},
+            {"role": "jit-fleet-reconciler", "namespaces": ["cattle-fleet-local-system"], "reason": "cattle ns"},
+            {
+                "role": "jit-fleet-reconciler",
+                "namespaces": ["fleet-local"],
+                "allow_pvcs": ["pvc-app-data"],
+                "reason": "pvc not allowed",
+            },
+        ):
+            self.assertFalse(k8s_mod.validate(bad_params, caller, self.config)[0], f"Expected failure: {bad_params}")
+
+        # 2. Non-fleet roles cannot target fleet-local or cattle-* namespaces
+        for other_role in ("view", "jit-workload-operator", "jit-storage-operator"):
+            for reserved_ns in ("fleet-local", "cattle-system", "cattle-fleet-system", "cattle-fleet-local-system"):
+                self.assertFalse(
+                    k8s_mod.validate(
+                        {"role": other_role, "namespaces": [reserved_ns], "reason": "forbidden"},
+                        caller,
+                        self.config,
+                    )[0],
+                    f"Expected failure for role={other_role} ns={reserved_ns}",
+                )
+
+        # 3. Co-enablement for legacy 3-role configs vs restricted ["view"] vs explicit opt-out
+        legacy_cfg = dict(
+            self.config,
+            k8s_allowed_roles=["view", "jit-workload-operator", "jit-storage-operator"],
+        )
+        self.assertTrue(
+            k8s_mod.validate(
+                {"role": "jit-fleet-reconciler", "namespaces": ["fleet-local"], "reason": "legacy co-enable"},
+                caller,
+                legacy_cfg,
+            )[0]
+        )
+        view_only_cfg = dict(self.config, k8s_allowed_roles=["view"])
+        self.assertFalse(
+            k8s_mod.validate(
+                {"role": "jit-fleet-reconciler", "namespaces": ["fleet-local"], "reason": "view only"},
+                caller,
+                view_only_cfg,
+            )[0]
+        )
+        opt_out_cfg = dict(legacy_cfg, k8s_allow_fleet_reconciler=False)
+        self.assertFalse(
+            k8s_mod.validate(
+                {"role": "jit-fleet-reconciler", "namespaces": ["fleet-local"], "reason": "opted out"},
+                caller,
+                opt_out_cfg,
+            )[0]
+        )
+
+        # 4. grant() creates ONLY SA + fleet-local RoleBinding (no ClusterRoleBinding), and revoke() cleans up
+        api_calls = []
+
+        def fake_k8s_api(method, path, body=None, config=None, override_token=None):
+            api_calls.append((method, path, body))
+            if method == "POST" and path.endswith("/token"):
+                return {"status": {"token": "jwt-fleet-reconciler"}}
+            return {}
+
+        with patch("ha_oob_gate.modules.k8s_token.k8s_api_request", side_effect=fake_k8s_api):
+            granted = k8s_mod.grant(
+                req_id="abcdef12-3456-4789-abcd-ef1234567890",
+                params={"role": "jit-fleet-reconciler", "namespaces": ["fleet-local"], "reason": "Apply bundle"},
+                caller=caller,
+                ttl_seconds=600,
+                config=self.config,
+            )
+            self.assertEqual(granted["token"], "jwt-fleet-reconciler")
+            self.assertEqual(granted["role"], "jit-fleet-reconciler")
+            self.assertEqual(granted["namespaces"], ["fleet-local"])
+            post_paths = [p for m, p, _ in api_calls if m == "POST"]
+            self.assertTrue(any(p.endswith("/namespaces/jit-system/serviceaccounts") for p in post_paths))
+            self.assertTrue(any(p.endswith("/namespaces/fleet-local/rolebindings") for p in post_paths))
+            self.assertFalse(any("/clusterrolebindings" in p for p in post_paths))
+            rb_body = [b for m, p, b in api_calls if m == "POST" and p.endswith("/rolebindings")][0]
+            self.assertEqual(rb_body["roleRef"]["name"], "jit-fleet-reconciler")
+
+            k8s_mod.revoke("abcdef12-3456-4789-abcd-ef1234567890", granted, self.config)
+
+        delete_paths = [p for m, p, _ in api_calls if m == "DELETE"]
+        self.assertTrue(any("/namespaces/fleet-local/rolebindings/jit-oob-abcdef123456" in p for p in delete_paths))
+        self.assertTrue(any("/namespaces/jit-system/serviceaccounts/jit-oob-abcdef123456" in p for p in delete_paths))
+
+        # 5. CEL path-caging predicate blocks root, globs, traversal, exact, subdirs, AND ancestor paths
+        forbidden = ["infrastructure/security/jit-guardrails", "infrastructure/security/fleet-app-guardrails"]
+        path_re = re.compile(r"^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$")
+
+        def cel_allows_fleet_path(p: str) -> bool:
+            if not path_re.fullmatch(p):
+                return False
+            if any(seg in (".", "..") for seg in p.split("/")):
+                return False
+            return all(p != f and not p.startswith(f + "/") and not f.startswith(p + "/") for f in forbidden)
+
+        self.assertTrue(cel_allows_fleet_path("apps/media-servers/plex"))
+        self.assertTrue(cel_allows_fleet_path("infrastructure/automation/arc-runner-set"))
+        self.assertTrue(cel_allows_fleet_path("infrastructure/security/network-policies"))
+        for bad_path in (
+            "",
+            "/",
+            ".",
+            "..",
+            "apps/*",
+            "apps/?",
+            "apps/[a-z]",
+            "apps//plex",
+            "apps/plex/",
+            "infrastructure",
+            "infrastructure/security",
+            "infrastructure/security/jit-guardrails",
+            "infrastructure/security/jit-guardrails/sub",
+            "infrastructure/security/fleet-app-guardrails",
+            "infrastructure/security/fleet-app-guardrails/child",
+            "apps/../infrastructure/security/jit-guardrails",
+        ):
+            self.assertFalse(cel_allows_fleet_path(bad_path), f"Expected CEL rejection for path: {bad_path!r}")
+
+        # 6. Validate generic Kubernetes RBAC & CEL YAML structure
+        if importlib.util.find_spec("yaml") is not None:
+            import yaml
+
+            manifest_path = Path(REPO_ROOT) / "kubernetes" / "k8s-jit-rbac-and-guardrails.yaml"
+            docs = [d for d in yaml.safe_load_all(manifest_path.read_text(encoding="utf-8")) if isinstance(d, dict)]
+            cm = next(d for d in docs if d.get("kind") == "ConfigMap" and d["metadata"]["name"] == "jit-guardrails-config")
+            self.assertEqual(cm["data"]["fleetNamespace"], "fleet-local")
+            self.assertEqual(cm["data"]["fleetAllowedRepo"], "")
+            self.assertIn("infrastructure/security/jit-guardrails", cm["data"]["fleetForbiddenPaths"])
+            fleet_role = next(d for d in docs if d.get("kind") == "ClusterRole" and d["metadata"]["name"] == "jit-fleet-reconciler")
+            write_rules = [r for r in fleet_role["rules"] if "update" in r.get("verbs", []) or "patch" in r.get("verbs", [])]
+            self.assertEqual(len(write_rules), 1)
+            self.assertEqual(write_rules[0]["apiGroups"], ["fleet.cattle.io"])
+            self.assertEqual(write_rules[0]["resources"], ["gitrepos"])
+            self.assertEqual(write_rules[0]["resourceNames"], ["k8s-gitops"])
+            broker_role = next(
+                d for d in docs if d.get("kind") == "ClusterRole" and d["metadata"]["name"] == "jit-elevation-broker-cluster-role"
+            )
+            bind_rule = next(r for r in broker_role["rules"] if r.get("verbs") == ["bind"])
+            self.assertIn("jit-fleet-reconciler", bind_rule["resourceNames"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

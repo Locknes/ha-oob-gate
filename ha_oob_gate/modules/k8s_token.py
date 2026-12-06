@@ -22,6 +22,7 @@ DEFAULT_ALLOWED_ROLES = {
     "view",
     "jit-workload-operator",
     "jit-storage-operator",
+    "jit-fleet-reconciler",
 }
 
 DEFAULT_PROTECTED_NAMESPACES = {
@@ -30,7 +31,30 @@ DEFAULT_PROTECTED_NAMESPACES = {
     "kube-public",
     "kube-node-lease",
     "cert-manager",
+    "fleet-local",
+    "cattle-system",
+    "cattle-fleet-system",
+    "cattle-fleet-local-system",
 }
+
+
+def _resolve_allowed_roles(config: Dict[str, Any]) -> set[str]:
+    """
+    Resolve allowed Kubernetes JIT roles from daemon configuration.
+    Hosts configured before v5.6 with the standard 3-role allowlist automatically
+    co-enable `jit-fleet-reconciler` unless explicitly opted out via
+    `k8s_allow_fleet_reconciler: false`.
+    """
+    raw_roles = config.get("k8s_allowed_roles")
+    if raw_roles is None:
+        return set(DEFAULT_ALLOWED_ROLES)
+    allowed = {str(r).strip() for r in raw_roles if str(r).strip()}
+    if (
+        {"jit-workload-operator", "jit-storage-operator"}.issubset(allowed)
+        and config.get("k8s_allow_fleet_reconciler", True) is not False
+    ):
+        allowed.add("jit-fleet-reconciler")
+    return allowed
 
 # DNS-1123 subdomain regex matching valid Kubernetes PersistentVolumeClaim names
 PVC_NAME_REGEX = re.compile(
@@ -97,13 +121,16 @@ class K8sTokenModule(BaseGateModule):
         namespaces = params.get("namespaces", ["default"])
         reason = str(params.get("reason", "")).strip()
 
-        allowed_roles = set(config.get("k8s_allowed_roles", DEFAULT_ALLOWED_ROLES))
+        allowed_roles = _resolve_allowed_roles(config)
         protected_ns = set(config.get("k8s_protected_namespaces", DEFAULT_PROTECTED_NAMESPACES))
+        fleet_ns = str(config.get("k8s_fleet_namespace", "fleet-local")).strip() or "fleet-local"
 
         if role not in allowed_roles:
             return False, f"Role '{role}' is not in allowed roles: {sorted(allowed_roles)}"
         if not isinstance(namespaces, list) or not namespaces:
             return False, "namespaces must be a non-empty list"
+
+        cleaned_namespaces: List[str] = []
         for ns in namespaces:
             if not isinstance(ns, str) or not ns.strip():
                 return False, "Invalid namespace entry"
@@ -113,14 +140,34 @@ class K8sTokenModule(BaseGateModule):
                     False,
                     "Wildcard namespace '*' is forbidden to prevent cluster-wide read exposure; specify explicit workload namespaces",
                 )
-            if clean_ns in protected_ns or clean_ns.startswith("kube-"):
-                return False, f"Namespace '{clean_ns}' is a protected control-plane namespace and cannot be targeted"
+            cleaned_namespaces.append(clean_ns)
+
+        if role == "jit-fleet-reconciler":
+            if fleet_ns.startswith(("kube-", "cattle-")) or fleet_ns in {
+                "jit-system",
+                "kube-system",
+                "kube-public",
+                "kube-node-lease",
+                "cert-manager",
+            }:
+                return False, f"Configured k8s_fleet_namespace '{fleet_ns}' cannot be targeted"
+            if cleaned_namespaces != [fleet_ns]:
+                return False, f"Role 'jit-fleet-reconciler' may only target namespace '{fleet_ns}'"
+        else:
+            for clean_ns in cleaned_namespaces:
+                if clean_ns == fleet_ns:
+                    return (
+                        False,
+                        f"Namespace '{clean_ns}' is reserved for 'jit-fleet-reconciler' and cannot be targeted by '{role}'",
+                    )
+                if clean_ns in protected_ns or clean_ns.startswith(("kube-", "cattle-")):
+                    return False, f"Namespace '{clean_ns}' is a protected control-plane namespace and cannot be targeted"
 
         pvc_ok, allow_pvcs, pvc_err = _normalize_allow_pvcs(params.get("allow_pvcs"))
         if not pvc_ok:
             return False, pvc_err
-        if allow_pvcs and role == "view":
-            return False, "allow_pvcs cannot be combined with read-only 'view' role"
+        if allow_pvcs and role in ("view", "jit-fleet-reconciler"):
+            return False, f"allow_pvcs cannot be combined with '{role}' role"
         if allow_pvcs:
             sa_prefix = str(config.get("k8s_jit_sa_prefix", "jit-oob-"))
             candidate_sa = build_jit_sa_name(sa_prefix, "0" * 12, allow_pvcs)
@@ -196,8 +243,8 @@ class K8sTokenModule(BaseGateModule):
         broker_ns = str(config.get("k8s_broker_namespace", "jit-system"))
         sa_prefix = str(config.get("k8s_jit_sa_prefix", "jit-oob-"))
         label_domain = str(config.get("k8s_label_domain", "oob.gate")).rstrip("/")
-        role = str(params["role"])
-        namespaces: List[str] = list(params["namespaces"])
+        role = str(params["role"]).strip()
+        namespaces: List[str] = [str(ns).strip() for ns in params["namespaces"]]
         _, allow_pvcs, _ = _normalize_allow_pvcs(params.get("allow_pvcs"))
         short_id = req_id.replace("-", "")[:12]
         sa_name = build_jit_sa_name(sa_prefix, short_id, allow_pvcs)
