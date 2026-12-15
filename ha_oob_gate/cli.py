@@ -495,20 +495,35 @@ def cmd_k8s_token(args: argparse.Namespace, config: Dict[str, Any]) -> None:
     if allow_pvcs:
         req_params["allow_pvcs"] = allow_pvcs
 
+    raw_timeout = getattr(args, "timeout", None)
+    req_timeout: Optional[int] = None
+    if raw_timeout is not None:
+        if int(raw_timeout) < 1:
+            sys.stderr.write("[oob-auth] ❌ --timeout must be a positive integer (seconds).\n")
+            sys.exit(1)
+        req_timeout = int(raw_timeout)
+        req_params["approval_timeout_seconds"] = req_timeout
+
+    eff_wait_timeout = float(req_timeout) if req_timeout is not None else float(config.get("timeout_seconds", 900))
+
     if not args.broker_url and os.path.exists(config["socket_path"]):
         sys.stderr.write(
             f"[oob-auth] 📱 Requesting mobile approval for K8s role '{args.role}' in {namespaces}{pvc_note}...\n"
         )
         sys.stderr.flush()
-        resp = send_unix_socket_request(
-            config["socket_path"],
-            {
-                "action": "module_request",
-                "module": "k8s_token",
-                "params": req_params,
-            },
-            timeout=float(args.timeout or config.get("timeout_seconds", 900)) + 15,
-        )
+        try:
+            resp = send_unix_socket_request(
+                config["socket_path"],
+                {
+                    "action": "module_request",
+                    "module": "k8s_token",
+                    "params": req_params,
+                },
+                timeout=eff_wait_timeout + 15.0,
+            )
+        except (TimeoutError, socket.timeout):
+            sys.stderr.write("[oob-auth] ❌ Timed out waiting for approval.\n")
+            sys.exit(1)
         if resp.get("status") == "approved" and resp.get("token"):
             _save_k8s_lease(
                 req_id=resp.get("request_id", ""),
@@ -557,7 +572,7 @@ def cmd_k8s_token(args: argparse.Namespace, config: Dict[str, Any]) -> None:
     sys.stderr.write("[oob-auth]    Waiting for mobile approval via Home Assistant...\n")
     sys.stderr.flush()
 
-    deadline = time.time() + args.timeout
+    deadline = time.time() + eff_wait_timeout
     while time.time() < deadline:
         poll_url = f"{broker_url}/v1/requests/{req_id}?caller_nonce={caller_nonce}&wait=20"
         poll_req = urllib.request.Request(poll_url, method="GET")
@@ -1072,7 +1087,12 @@ def main(argv: Optional[list[str]] = None) -> None:
             help="Optional exact PVC claimName(s) pinned into the ephemeral SA for CEL-guarded Pod/Deployment mounts",
         )
         p_k8s.add_argument("--reason", required=True)
-        p_k8s.add_argument("--timeout", type=int, default=300)
+        p_k8s.add_argument(
+            "--timeout",
+            type=int,
+            default=None,
+            help="Optional maximum approval wait timeout in seconds (defaults to daemon timeout_seconds)",
+        )
         p_k8s.add_argument("--raw", action="store_true", help="Print bare JWT on stdout instead of `export K8S_JIT_TOKEN=...`")
 
         p_gh = sub.add_parser("github-token", help="Request a tag-evaluated GitHub App single-repo token or Vault PAT")

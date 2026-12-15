@@ -405,7 +405,7 @@ class GateEngine:
         Never evicts in-flight `"processing"` requests.
         """
         pending_cleanup: list[Tuple[BaseGateModule, Dict[str, Any]]] = []
-        max_pending_age = float(self.config.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)) + 60.0
+        default_max_pending_age = float(self.config.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)) + 60.0
         retention_sec = float(
             self.config.get("resolved_request_retention_seconds", DEFAULT_RESOLVED_RETENTION_SECONDS)
         )
@@ -415,6 +415,10 @@ class GateEngine:
             if status == "processing":
                 continue
             if status == "pending":
+                req_timeout = req.get("approval_timeout_seconds")
+                max_pending_age = (
+                    (float(req_timeout) + 60.0) if req_timeout is not None else default_max_pending_age
+                )
                 if now - float(req.get("created_at", now)) > max_pending_age:
                     self.active_requests.pop(req_id, None)
                     req["status"] = "timeout"
@@ -545,6 +549,17 @@ class GateEngine:
             )
             return grant_res
 
+        cfg_timeout = max(1, int(self.config.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)))
+        eff_timeout_sec = cfg_timeout
+        raw_req_timeout = params.get("approval_timeout_seconds")
+        if raw_req_timeout is not None and not isinstance(raw_req_timeout, bool):
+            try:
+                parsed_req_timeout = int(raw_req_timeout)
+                if parsed_req_timeout >= 1:
+                    eff_timeout_sec = min(parsed_req_timeout, cfg_timeout)
+            except (ValueError, TypeError):
+                pass
+
         evicted_cleanup: list[Tuple[BaseGateModule, Dict[str, Any]]] = []
         with self.lock:
             if len(self.active_requests) >= MAX_ACTIVE_REQUESTS:
@@ -575,6 +590,7 @@ class GateEngine:
                     "params": params,
                     "caller": caller,
                     "ttl_seconds": ttl,
+                    "approval_timeout_seconds": eff_timeout_sec,
                     "condition": cond,
                     "status": "pending",
                     "created_at": time.time(),
@@ -623,7 +639,7 @@ class GateEngine:
             "callback_scheme": "https" if self.config.get("tls_enabled", True) else "http",
             "callback_host": self.config["callback_host"],
             "callback_port": self.config["callback_port"],
-            "timeout": self.config["timeout_seconds"],
+            "timeout": eff_timeout_sec,
         }
 
         if not trigger_ha_webhook(self.config, webhook_payload):
@@ -655,7 +671,7 @@ class GateEngine:
                 "ttl_seconds": ttl,
             }
 
-        timeout = wait_seconds if wait_seconds is not None else float(self.config["timeout_seconds"])
+        timeout = wait_seconds if wait_seconds is not None else float(eff_timeout_sec)
         return self.wait_for_resolution(
             req_id,
             timeout=timeout,

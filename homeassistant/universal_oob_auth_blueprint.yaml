@@ -88,10 +88,10 @@ variables:
     {%- else -%}
       {{ t }}
     {%- endif -%}
-  req_id: "{{ trigger.json.request_id }}"
-  nonce: "{{ trigger.json.nonce }}"
-  approve_nonce: "{{ trigger.json.approve_nonce | default(trigger.json.nonce) }}"
-  deny_nonce: "{{ trigger.json.deny_nonce | default(trigger.json.nonce) }}"
+  req_id: "{{ (trigger.json.request_id | default('')) | string | trim }}"
+  nonce: "{{ (trigger.json.nonce | default('')) | string | trim }}"
+  approve_nonce: "{{ (trigger.json.approve_nonce | default(nonce, true)) | string | trim }}"
+  deny_nonce: "{{ (trigger.json.deny_nonce | default(nonce, true)) | string | trim }}"
   module_name: "{{ trigger.json.module | default('pam_sudo') }}"
   verify_code: "{{ trigger.json.verify_code | default('') }}"
   h_name: "{{ trigger.json.hostname | default('host') }}"
@@ -205,18 +205,28 @@ actions:
       - condition: template
         value_template: "{{ (trigger.json.clear | default(false)) == true }}"
     then:
-      - event: oob_request_cancelled
-        event_data:
-          request_id: "{{ req_id }}"
-      - action: "{{ notify_action }}"
-        data:
-          message: "clear_notification"
-          data:
-            tag: "{{ notif_tag }}"
+      - if:
+          - condition: template
+            value_template: "{{ (req_id | length) > 0 }}"
+        then:
+          - event: oob_request_cancelled
+            event_data:
+              request_id: "{{ req_id }}"
+          - action: "{{ notify_action }}"
+            data:
+              message: "clear_notification"
+              data:
+                tag: "{{ notif_tag }}"
       - stop: "Cleared cancelled OOB notification"
 
   - condition: template
-    value_template: "{{ cb_scheme in ['https', 'http'] and cb_host in allowed_hosts and cb_port in ['8443', '8080'] }}"
+    value_template: >-
+      {{ (req_id | length) == 36
+         and (approve_nonce | length) == 64
+         and (deny_nonce | length) == 64
+         and cb_scheme in ['https', 'http']
+         and cb_host in allowed_hosts
+         and cb_port in ['8443', '8080'] }}
 
   - repeat:
       sequence:
