@@ -104,7 +104,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         init_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.config)
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "ha-oob-gate")
         self.assertEqual(init_resp["result"]["serverInfo"]["version"], __version__)
-        self.assertEqual(__version__, "5.6.0")
+        self.assertEqual(__version__, "5.6.1")
 
         list_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, self.config)
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}
@@ -678,6 +678,84 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         self.assertFalse(mcp_default["result"]["isError"])
         self.assertEqual(seen_mcp[-1]["params"]["role"], "jit-workload-operator")
         self.assertEqual(seen_mcp[-1]["params"]["namespaces"], ["default"])
+
+    def test_k8s_token_timeout_alignment_and_blueprint_clear_guards(self) -> None:
+        import ha_oob_gate.cli as cli_mod
+
+        cfg_900 = dict(self.config, timeout_seconds=900)
+        recorded: list[tuple[dict, float]] = []
+
+        def fake_sock(sock_path, payload, timeout):
+            recorded.append((payload, timeout))
+            return {
+                "status": "approved",
+                "request_id": "req-k8s-to-1",
+                "caller_nonce": "cnonce-k8s-to-1",
+                "token": "eyJhbGciOiJSUzI1NiJ9.to.jwt",
+                "service_account": "jit-system:jit-oob-to1",
+                "expires_at": "2026-12-15T23:00:00Z",
+            }
+
+        with patch.dict(os.environ, {"XDG_RUNTIME_DIR": self.runtime_dir}, clear=False):
+            with patch("ha_oob_gate.cli.load_config", return_value=cfg_900):
+                # 1. Default `k8s-token` (no `--timeout`) uses daemon `timeout_seconds + 15` (915s, not 315s)
+                out1, err1 = io.StringIO(), io.StringIO()
+                with patch("ha_oob_gate.cli.send_unix_socket_request", side_effect=fake_sock):
+                    with redirect_stdout(out1), redirect_stderr(err1):
+                        cli_mod.main(["k8s-token", "--namespaces", "app-ns", "--reason", "Default 15m wait"])
+                self.assertEqual(recorded[-1][1], 915.0)
+                self.assertNotIn("approval_timeout_seconds", recorded[-1][0]["params"])
+
+                # 2. Explicit `--timeout 120` forwards `approval_timeout_seconds: 120` and uses 135s socket timeout
+                out2, err2 = io.StringIO(), io.StringIO()
+                with patch("ha_oob_gate.cli.send_unix_socket_request", side_effect=fake_sock):
+                    with redirect_stdout(out2), redirect_stderr(err2):
+                        cli_mod.main([
+                            "k8s-token",
+                            "--namespaces",
+                            "app-ns",
+                            "--timeout",
+                            "120",
+                            "--reason",
+                            "Short 2m wait",
+                        ])
+                self.assertEqual(recorded[-1][1], 135.0)
+                self.assertEqual(recorded[-1][0]["params"]["approval_timeout_seconds"], 120)
+
+                # 3. Invalid `--timeout 0` fails closed immediately
+                out3, err3 = io.StringIO(), io.StringIO()
+                with redirect_stdout(out3), redirect_stderr(err3):
+                    with self.assertRaises(SystemExit) as cm_bad:
+                        cli_mod.main([
+                            "k8s-token",
+                            "--namespaces",
+                            "app-ns",
+                            "--timeout",
+                            "0",
+                            "--reason",
+                            "Invalid zero timeout",
+                        ])
+                    self.assertEqual(cm_bad.exception.code, 1)
+                self.assertIn("positive integer", err3.getvalue())
+
+                # 4. Socket TimeoutError prints clean banner and exits 1 without unhandled traceback
+                out4, err4 = io.StringIO(), io.StringIO()
+                with patch("ha_oob_gate.cli.send_unix_socket_request", side_effect=TimeoutError("timed out")):
+                    with redirect_stdout(out4), redirect_stderr(err4):
+                        with self.assertRaises(SystemExit) as cm_to:
+                            cli_mod.main(["k8s-token", "--namespaces", "app-ns", "--reason", "Socket timeout"])
+                        self.assertEqual(cm_to.exception.code, 1)
+                self.assertEqual(out4.getvalue(), "")
+                self.assertIn("Timed out waiting for approval", err4.getvalue())
+
+        # 5. Blueprint guards missing `request_id`/`nonce` on `test`/`clear` webhooks and enforces strict lengths
+        bp_text = (Path(REPO_ROOT) / "homeassistant" / "universal_oob_auth_blueprint.yaml").read_text(encoding="utf-8")
+        self.assertIn("trigger.json.request_id | default('')", bp_text)
+        self.assertIn("trigger.json.nonce | default('')", bp_text)
+        self.assertNotIn("default(trigger.json.nonce)", bp_text)
+        self.assertIn("(req_id | length) == 36", bp_text)
+        self.assertIn("(approve_nonce | length) == 64", bp_text)
+        self.assertIn("(deny_nonce | length) == 64", bp_text)
 
 
 if __name__ == "__main__":

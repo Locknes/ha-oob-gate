@@ -1079,6 +1079,32 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
             bind_rule = next(r for r in broker_role["rules"] if r.get("verbs") == ["bind"])
             self.assertIn("jit-fleet-reconciler", bind_rule["resourceNames"])
 
+    def test_approval_timeout_seconds_clamps_downward_only(self) -> None:
+        caller = CallerInfo(uid=1001, gid=1001, pid=4099, username="dev-agent", is_root=False)
+        captured = []
+        with patch("ha_oob_gate.daemon.trigger_ha_webhook", side_effect=lambda c, p: (captured.append(p) or True)):
+            # 1. Caller requesting shorter timeout (12s < config 30s) shortens webhook countdown & pending entry
+            res_short = self.engine.submit_and_wait(
+                "generic_confirm",
+                {"summary": "Short timeout", "reason": "Test downward clamp", "approval_timeout_seconds": 12},
+                caller,
+                wait_seconds=0,
+            )
+            self.assertEqual(res_short["code"], 202)
+            self.assertEqual(captured[-1]["timeout"], 12)
+            self.assertEqual(self.engine.active_requests[res_short["request_id"]]["approval_timeout_seconds"], 12)
+
+            # 2. Caller attempting to extend timeout (9999s > config 30s) is hard-clamped to config 30s
+            res_long = self.engine.submit_and_wait(
+                "generic_confirm",
+                {"summary": "Oversized timeout", "reason": "Must not exceed daemon cap", "approval_timeout_seconds": 9999},
+                caller,
+                wait_seconds=0,
+            )
+            self.assertEqual(res_long["code"], 202)
+            self.assertEqual(captured[-1]["timeout"], 30)
+            self.assertEqual(self.engine.active_requests[res_long["request_id"]]["approval_timeout_seconds"], 30)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
