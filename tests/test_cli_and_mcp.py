@@ -104,7 +104,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         init_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.config)
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "ha-oob-gate")
         self.assertEqual(init_resp["result"]["serverInfo"]["version"], __version__)
-        self.assertEqual(__version__, "5.6.1")
+        self.assertEqual(__version__, "5.6.2")
 
         list_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, self.config)
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}
@@ -750,12 +750,157 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
 
         # 5. Blueprint guards missing `request_id`/`nonce` on `test`/`clear` webhooks and enforces strict lengths
         bp_text = (Path(REPO_ROOT) / "homeassistant" / "universal_oob_auth_blueprint.yaml").read_text(encoding="utf-8")
-        self.assertIn("trigger.json.request_id | default('')", bp_text)
-        self.assertIn("trigger.json.nonce | default('')", bp_text)
+        self.assertIn("j.get('request_id')", bp_text)
+        self.assertIn("j.get('nonce')", bp_text)
         self.assertNotIn("default(trigger.json.nonce)", bp_text)
-        self.assertIn("(req_id | length) == 36", bp_text)
-        self.assertIn("(approve_nonce | length) == 64", bp_text)
-        self.assertIn("(deny_nonce | length) == 64", bp_text)
+        self.assertIn("((oob_ctx.req_id | string) | length) == 36", bp_text)
+        self.assertIn("((oob_ctx.approve_nonce | string) | length) == 64", bp_text)
+        self.assertIn("((oob_ctx.deny_nonce | string) | length) == 64", bp_text)
+
+    def test_blueprint_ha_native_typing_and_dict_method_safety(self) -> None:
+        import ast
+        import re
+        from types import SimpleNamespace
+
+        bp_text = (Path(REPO_ROOT) / "homeassistant" / "universal_oob_auth_blueprint.yaml").read_text(encoding="utf-8")
+
+        # 1. Stdlib-only invariant: `trigger.json.<attr>` must never look up dict keys via dot notation
+        #    (e.g., `trigger.json.clear` resolves to Python's built-in `dict.clear` method in Jinja2!).
+        dot_accesses = set(re.findall(r"trigger\.json\.([A-Za-z_][A-Za-z0-9_]*)", bp_text))
+        self.assertEqual(dot_accesses, {"get"}, f"Unsafe dot-attribute lookups on trigger.json: {dot_accesses}")
+        self.assertIn("trigger.json.get('clear', false) == true", bp_text)
+        self.assertIn("(oob_ctx.cb_port | string) in ['8443', '8080']", bp_text)
+        self.assertIn("wait.trigger.event.context.user_id", bp_text)
+
+        # 2. Full Home Assistant `parse_result=True` (`ast.literal_eval`) template simulation when PyYAML + Jinja2 exist
+        if importlib.util.find_spec("yaml") is None or importlib.util.find_spec("jinja2") is None:
+            return
+
+        import jinja2
+        import yaml
+
+        class _HaSafeLoader(yaml.SafeLoader):
+            pass
+
+        for tag in ("!input", "!secret"):
+            _HaSafeLoader.add_constructor(tag, lambda loader, node: f"{node.tag}:{node.value}")
+
+        bp = yaml.load(bp_text, Loader=_HaSafeLoader)
+        env = jinja2.Environment()
+
+        def ha_render(val, ctx: dict):
+            if not isinstance(val, str) or ("{{" not in val and "{%" not in val):
+                return val
+            rendered = env.from_string(val).render(**ctx).strip()
+            if rendered.lower() == "true":
+                return True
+            if rendered.lower() == "false":
+                return False
+            try:
+                return ast.literal_eval(rendered)
+            except (ValueError, SyntaxError, MemoryError, RecursionError):
+                return rendered
+
+        def eval_variables(trigger_json, inputs: dict | None = None) -> dict:
+            inp = {
+                "notify_service": "notify.mobile_app_test",
+                "callback_service": "rest_command.oob_gate_callback",
+                "timeout_minutes": 15,
+                "allowed_callback_hosts": "192.0.2.20,oob-gate.example.com",
+                "allowed_approver_user_id": "123456789012345678901234567890e2",
+                "allowed_device_id": "99999999999999999999999999999999",
+            }
+            if inputs:
+                inp.update(inputs)
+            ctx: dict = {
+                "trigger": SimpleNamespace(json=trigger_json),
+                "now": lambda: SimpleNamespace(timestamp=lambda: 1797378000.0),
+                "repeat": SimpleNamespace(index=1),
+            }
+            for var_name, raw_expr in bp["variables"].items():
+                if isinstance(raw_expr, str) and raw_expr.startswith("!input:"):
+                    ctx[var_name] = inp[raw_expr.split(":", 1)[1]]
+                else:
+                    ctx[var_name] = ha_render(raw_expr, ctx)
+            return ctx
+
+        actions = bp["actions"]
+
+        # Case A: Connectivity probe `{"test": True}` stops cleanly at action/0
+        ctx_test = eval_variables({"test": True, "message": "ha-oob-gate connectivity test"})
+        self.assertFalse(ha_render(actions[0]["value_template"], ctx_test))
+
+        # Case B: Cancellation `{"clear": True, ...}` enters action/1 instead of hitting `dict.clear`!
+        ctx_clear = eval_variables(
+            {
+                "clear": True,
+                "action": "clear_notification",
+                "request_id": "9fd23265-b6c9-4644-bbc1-081a955a0447",
+                "tag": "oob_9fd23265-b6c9-4644-bbc1-081a955a0447",
+                "hostname": "bastion-host",
+                "message": "clear_notification",
+            }
+        )
+        self.assertTrue(ha_render(actions[0]["value_template"], ctx_clear))
+        self.assertTrue(ha_render(actions[1]["if"][0]["value_template"], ctx_clear))
+        self.assertTrue(ha_render(actions[1]["then"][0]["if"][0]["value_template"], ctx_clear))
+
+        # Case C: Approval request with integer `callback_port: 8443` and float-like hex (`0E12`, `00...0e2`)
+        approve_nonce = "0" * 62 + "e2"
+        deny_nonce = "f" * 64
+        ctx_req = eval_variables(
+            {
+                "request_id": "9fd23265-b6c9-4644-bbc1-081a955a0447",
+                "approve_nonce": approve_nonce,
+                "deny_nonce": deny_nonce,
+                "module": "k8s_token",
+                "verify_code": "0E12",
+                "hostname": "bastion-host",
+                "callback_scheme": "http",
+                "callback_host": "192.0.2.20",
+                "callback_port": 8443,
+            }
+        )
+        self.assertTrue(ha_render(actions[0]["value_template"], ctx_req))
+        self.assertFalse(ha_render(actions[1]["if"][0]["value_template"], ctx_req))
+        self.assertTrue(ha_render(actions[2]["value_template"], ctx_req))
+        self.assertEqual(ctx_req["approve_btn_title"], "Approve [0E12]")
+        notify_step = actions[3]["repeat"]["sequence"][1]
+        self.assertEqual(ha_render(notify_step["data"]["data"]["critical_text"], ctx_req), "#0E12")
+
+        # Verify `wait.trigger.event.context.user_id` check accepts matching user and rejects wrong user
+        until_tpl = actions[3]["repeat"]["until"][0]["value_template"]
+        approve_choose_tpl = actions[4]["choose"][1]["conditions"][0]["value_template"]
+
+        ctx_wrong_user = dict(
+            ctx_req,
+            wait=SimpleNamespace(
+                trigger=SimpleNamespace(
+                    event=SimpleNamespace(
+                        event_type="mobile_app_notification_action",
+                        data={"action": f"APPROVE_OOB_{approve_nonce[:24]}", "device_id": "99999999999999999999999999999999"},
+                        context=SimpleNamespace(user_id="00000000000000000000000000000000"),
+                    )
+                )
+            ),
+        )
+        self.assertFalse(ha_render(until_tpl, ctx_wrong_user))
+        self.assertFalse(ha_render(approve_choose_tpl, ctx_wrong_user))
+
+        ctx_right_user = dict(
+            ctx_req,
+            wait=SimpleNamespace(
+                trigger=SimpleNamespace(
+                    event=SimpleNamespace(
+                        event_type="mobile_app_notification_action",
+                        data={"action": f"APPROVE_OOB_{approve_nonce[:24]}", "device_id": "99999999999999999999999999999999"},
+                        context=SimpleNamespace(user_id="123456789012345678901234567890e2"),
+                    )
+                )
+            ),
+        )
+        self.assertTrue(ha_render(until_tpl, ctx_right_user))
+        self.assertTrue(ha_render(approve_choose_tpl, ctx_right_user))
 
 
 if __name__ == "__main__":
