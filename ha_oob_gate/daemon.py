@@ -297,7 +297,10 @@ class GateEngine:
         self.config = config
         self.hmac_key = get_or_create_hmac_key(config.get("hmac_key_path", DEFAULT_HMAC_KEY_PATH))
         self.config["_hmac_key"] = self.hmac_key
-        self.modules: Dict[str, BaseGateModule] = discover_modules(config.get("enabled_modules"))
+        self.modules: Dict[str, BaseGateModule] = discover_modules(
+            config.get("enabled_modules"),
+            strict=bool(config.get("strict_enabled_modules", False)),
+        )
         self._ipc_aliases: Dict[str, str] = {
             mod.ipc_elevation_alias: mod_name
             for mod_name, mod in self.modules.items()

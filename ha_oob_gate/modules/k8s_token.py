@@ -154,6 +154,14 @@ class K8sTokenModule(BaseGateModule):
             if cleaned_namespaces != [fleet_ns]:
                 return False, f"Role 'jit-fleet-reconciler' may only target namespace '{fleet_ns}'"
         else:
+            allowed_ns: set[str] | None = None
+            if "k8s_allowed_namespaces" in config and config["k8s_allowed_namespaces"] is not None:
+                raw_allowed_ns = config["k8s_allowed_namespaces"]
+                if not isinstance(raw_allowed_ns, list):
+                    return False, "k8s_allowed_namespaces must be a list of namespace names"
+                allowed_ns = {ns.strip() for ns in raw_allowed_ns if isinstance(ns, str) and ns.strip()}
+                if not allowed_ns:
+                    return False, "k8s_allowed_namespaces is configured but empty (failing closed)"
             for clean_ns in cleaned_namespaces:
                 if clean_ns == fleet_ns:
                     return (
@@ -162,6 +170,11 @@ class K8sTokenModule(BaseGateModule):
                     )
                 if clean_ns in protected_ns or clean_ns.startswith(("kube-", "cattle-")):
                     return False, f"Namespace '{clean_ns}' is a protected control-plane namespace and cannot be targeted"
+                if allowed_ns is not None and clean_ns not in allowed_ns:
+                    return (
+                        False,
+                        f"Namespace '{clean_ns}' is not in k8s_allowed_namespaces: {sorted(allowed_ns)}",
+                    )
 
         pvc_ok, allow_pvcs, pvc_err = _normalize_allow_pvcs(params.get("allow_pvcs"))
         if not pvc_ok:
