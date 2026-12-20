@@ -271,6 +271,18 @@ class GitHubTokenGateModule(BaseGateModule):
 
     def _get_gh_config(self, config: Dict[str, Any]) -> Dict[str, Any]:
         mod_cfg = config.get("module_config", {}).get("github_token", {})
+        raw_owners = mod_cfg.get("allowed_owners")
+        allowed_owners = (
+            {o.strip().lower() for o in raw_owners if isinstance(o, str) and o.strip()}
+            if isinstance(raw_owners, (list, tuple, set))
+            else set()
+        )
+        raw_denied = mod_cfg.get("denied_repos")
+        denied_repos = (
+            {r.strip().lower().removesuffix(".git") for r in raw_denied if isinstance(r, str) and r.strip()}
+            if isinstance(raw_denied, (list, tuple, set))
+            else set()
+        )
         return {
             "api_url": mod_cfg.get("api_url", "https://api.github.com").rstrip("/"),
             "app_id": str(mod_cfg.get("app_id", os.environ.get("GITHUB_APP_ID", ""))).strip(),
@@ -279,6 +291,9 @@ class GitHubTokenGateModule(BaseGateModule):
             "vault_pat_path": mod_cfg.get("vault_pat_path", "/etc/ha-sudo/secrets/github_push_pat"),
             "allow_vault_pat_fallback": bool(mod_cfg.get("allow_vault_pat_fallback", True)),
             "default_repo_policy": mod_cfg.get("default_repo_policy", "deny"),
+            "allowed_owners": allowed_owners,
+            "denied_repos": denied_repos,
+            "force_oob_write": bool(mod_cfg.get("force_oob_write", False)),
         }
 
     def validate(self, params: Dict[str, Any], caller: CallerInfo, config: Dict[str, Any]) -> Tuple[bool, str]:
@@ -301,6 +316,15 @@ class GitHubTokenGateModule(BaseGateModule):
         params["workflows"] = workflows
 
         gh_cfg = self._get_gh_config(config)
+        owner, _ = repo_full.split("/", 1)
+        if gh_cfg["allowed_owners"] and owner.lower() not in gh_cfg["allowed_owners"]:
+            return (
+                False,
+                f"Repository owner '{owner}' is not in allowed_owners: {sorted(gh_cfg['allowed_owners'])}",
+            )
+        if repo_full.lower() in gh_cfg["denied_repos"]:
+            return False, f"Repository '{repo_full}' is explicitly denied by denied_repos policy"
+
         app_id = gh_cfg["app_id"]
         key_path = gh_cfg["private_key_path"]
         vault_pat_path = gh_cfg["vault_pat_path"]
@@ -356,6 +380,9 @@ class GitHubTokenGateModule(BaseGateModule):
                 requested_permission=perm,
                 default_policy=gh_cfg["default_repo_policy"],
             )
+            if gh_cfg["force_oob_write"] and perm == "write" and decision == "auto":
+                decision = "oob"
+                policy_reason = f"{policy_reason} (promoted to OOB approval by force_oob_write)"
             if decision != "deny" and workflows and decision == "auto":
                 decision = "oob"
                 policy_reason = "Workflow modification (--workflows) always requires Home Assistant OOB phone approval"

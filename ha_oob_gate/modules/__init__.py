@@ -153,16 +153,21 @@ class BaseGateModule:
         return True
 
 
-def discover_modules(enabled_names: Optional[list[str]] = None) -> Dict[str, BaseGateModule]:
+def discover_modules(
+    enabled_names: Optional[list[str]] = None,
+    strict: bool = False,
+) -> Dict[str, BaseGateModule]:
     """
     Dynamically discover and instantiate all BaseGateModule subclasses in this package.
+    When `strict=True`, loads only the exact module names in `enabled_names` without
+    auto-enabling companion modules (such as `github_repo_tier`).
     """
     effective_enabled: Optional[set[str]] = None
     if enabled_names is not None:
         effective_enabled = {str(n).strip() for n in enabled_names if str(n).strip()}
         # Hosts configured before v5.5 with `enabled_modules: [..., "github_repo_create"]`
         # should automatically expose companion `github_repo_tier` after self-update.
-        if "github_repo_create" in effective_enabled:
+        if not strict and "github_repo_create" in effective_enabled:
             effective_enabled.add("github_repo_tier")
 
     registry: Dict[str, BaseGateModule] = {}

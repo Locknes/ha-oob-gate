@@ -13,8 +13,14 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import ssl
 import sys
-from typing import Any, Callable, Dict, List, Optional
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import __version__
 from .daemon import load_config
@@ -231,15 +237,261 @@ MCP_TOOLS: List[Dict[str, Any]] = [
 ]
 
 
+DEFAULT_SA_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+TERMINAL_REQUEST_STATUSES = frozenset({"approved", "denied", "error", "timeout", "cancelled"})
+
+
+def _resolve_allowed_tools(config: Optional[Dict[str, Any]] = None) -> Optional[set[str]]:
+    """
+    Resolve optional MCP tool allowlist from `HA_OOB_ALLOWED_TOOLS` (env takes precedence)
+    or `config["allowed_tools"]`. Returns `None` when unset/empty; otherwise returns the
+    allowed tool names (failing closed if configured with only separators/whitespace).
+    """
+    raw_env = os.environ.get("HA_OOB_ALLOWED_TOOLS", "")
+    if raw_env.strip():
+        return {t.strip() for t in raw_env.split(",") if t.strip()}
+    if config is not None:
+        raw_cfg = config.get("allowed_tools")
+        if isinstance(raw_cfg, str) and raw_cfg.strip():
+            return {t.strip() for t in raw_cfg.split(",") if t.strip()}
+        if isinstance(raw_cfg, (list, tuple, set)):
+            cleaned = {t.strip() for t in raw_cfg if isinstance(t, str) and t.strip()}
+            if cleaned:
+                return cleaned
+    return None
+
+
+def _build_http_ssl_context(broker_url: str, cacert_path: str = "") -> Optional[ssl.SSLContext]:
+    """Build a verifying TLSv1.2+ SSLContext for HTTPS broker calls (never disables verification)."""
+    if not broker_url.startswith("https://"):
+        return None
+    if cacert_path and os.path.isfile(cacert_path):
+        ctx = ssl.create_default_context(cafile=cacert_path)
+    else:
+        ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    return ctx
+
+
+def _http_json_request(
+    url: str,
+    timeout: float,
+    ssl_ctx: Optional[ssl.SSLContext],
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    payload: Optional[Dict[str, Any]] = None,
+) -> Tuple[int, Dict[str, Any]]:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(url, data=body, headers=headers or {}, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout, context=ssl_ctx) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw) if raw else {}
+            if not isinstance(parsed, dict):
+                return resp.status, {"status": "error", "message": "Broker returned non-object JSON response"}
+            return resp.status, parsed
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw) if raw else {}
+            if not isinstance(parsed, dict):
+                parsed = {"message": raw}
+        except Exception:
+            parsed = {"message": raw or str(e.reason)}
+        return e.code, parsed
+
+
+def _normalize_http_error(code: int, data: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(data)
+    if out.get("status") in (None, "", "approved"):
+        out["status"] = "error"
+    out.setdefault("code", code)
+    if "message" not in out:
+        out["message"] = str(out.get("error") or f"Broker returned HTTP {code}")
+    return out
+
+
+def send_http_broker_request(
+    broker_url: str,
+    payload: Dict[str, Any],
+    timeout: float,
+    token_file: str = "",
+    cacert_path: str = "",
+) -> Dict[str, Any]:
+    """
+    Dispatch an MCP broker request over HTTP/HTTPS using only stdlib (`urllib.request` + `ssl`).
+    Authenticates POST calls with a Kubernetes ServiceAccount Bearer token and polls
+    `/v1/requests/<id>` until a terminal status or `timeout` deadline.
+    """
+    base_url = broker_url.strip().rstrip("/")
+    if not base_url.startswith(("https://", "http://")):
+        return {"status": "error", "code": 400, "message": "broker_url must start with https:// or http://"}
+
+    eff_token_file = (
+        token_file.strip()
+        or os.environ.get("HA_OOB_TOKEN_FILE", DEFAULT_SA_TOKEN_FILE).strip()
+    )
+    try:
+        with open(eff_token_file, "r", encoding="utf-8") as tf:
+            bearer_token = tf.read().strip()
+    except OSError as e:
+        return {"status": "error", "code": 401, "message": f"Unable to read bearer token file '{eff_token_file}': {e}"}
+    if not bearer_token:
+        return {"status": "error", "code": 401, "message": f"Bearer token file '{eff_token_file}' is empty"}
+
+    ssl_ctx = _build_http_ssl_context(base_url, cacert_path.strip())
+    auth_headers = {
+        "Authorization": f"Bearer {bearer_token}",
+        "Content-Type": "application/json",
+    }
+    action = str(payload.get("action", ""))
+    eff_timeout = max(1.0, float(timeout))
+
+    if action == "revoke":
+        code, data = _http_json_request(
+            f"{base_url}/v1/revoke",
+            timeout=min(eff_timeout, 30.0),
+            ssl_ctx=ssl_ctx,
+            method="POST",
+            headers=auth_headers,
+            payload={
+                "request_id": str(payload.get("request_id", "")),
+                "caller_nonce": str(payload.get("caller_nonce", "")),
+            },
+        )
+        return data if 200 <= code < 300 else _normalize_http_error(code, data)
+
+    if action == "ha_proxy_call":
+        code, data = _http_json_request(
+            f"{base_url}/v1/ha-proxy",
+            timeout=min(eff_timeout, 30.0),
+            ssl_ctx=ssl_ctx,
+            method="POST",
+            headers=auth_headers,
+            payload={
+                "request_id": str(payload.get("request_id", "")),
+                "caller_nonce": str(payload.get("caller_nonce", "")),
+                "method": str(payload.get("method", "GET")),
+                "path": str(payload.get("path", "")),
+                "body": payload.get("body"),
+            },
+        )
+        return data if 200 <= code < 300 else _normalize_http_error(code, data)
+
+    if action != "module_request":
+        return {"status": "error", "code": 400, "message": f"Unsupported HTTP broker action '{action}'"}
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    code, init_data = _http_json_request(
+        f"{base_url}/v1/request",
+        timeout=min(eff_timeout, 30.0),
+        ssl_ctx=ssl_ctx,
+        method="POST",
+        headers=auth_headers,
+        payload={
+            "module": str(payload.get("module", "")),
+            "params": payload.get("params") if isinstance(payload.get("params"), dict) else {},
+        },
+    )
+    if not (200 <= code < 300):
+        return _normalize_http_error(code, init_data)
+    if code != 202 or init_data.get("status") != "pending":
+        return init_data
+
+    req_id = str(init_data.get("request_id", ""))
+    caller_nonce = str(init_data.get("caller_nonce", ""))
+    if not req_id or not caller_nonce:
+        return {"status": "error", "code": 502, "message": "Broker returned 202 without request_id or caller_nonce"}
+
+    quoted_req_id = urllib.parse.quote(req_id, safe="")
+    quoted_nonce = urllib.parse.quote(caller_nonce, safe="")
+    poll_url = f"{base_url}/v1/requests/{quoted_req_id}?caller_nonce={quoted_nonce}&wait=20"
+
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            poll_code, pdata = _http_json_request(
+                poll_url,
+                timeout=max(2.0, min(25.0, remaining + 5.0)),
+                ssl_ctx=ssl_ctx,
+                method="GET",
+            )
+        except (TimeoutError, socket.timeout):
+            if time.monotonic() < deadline:
+                continue
+            break
+        except urllib.error.URLError as e:
+            if isinstance(e.reason, (TimeoutError, socket.timeout)) and time.monotonic() < deadline:
+                continue
+            raise
+
+        if not (200 <= poll_code < 300):
+            err_data = _normalize_http_error(poll_code, pdata)
+            if not err_data.get("request_id"):
+                err_data["request_id"] = req_id
+            if not err_data.get("caller_nonce"):
+                err_data["caller_nonce"] = caller_nonce
+            return err_data
+
+        if not pdata.get("request_id"):
+            pdata["request_id"] = req_id
+        if not pdata.get("caller_nonce"):
+            pdata["caller_nonce"] = caller_nonce
+
+        status = str(pdata.get("status", ""))
+        if status in TERMINAL_REQUEST_STATUSES:
+            return pdata
+        if status in ("pending", "processing"):
+            continue
+        return {
+            "status": "error",
+            "code": 502,
+            "request_id": req_id,
+            "caller_nonce": caller_nonce,
+            "message": f"Unexpected broker poll status '{status}'",
+        }
+
+    return {
+        "status": "timeout",
+        "request_id": req_id,
+        "caller_nonce": caller_nonce,
+        "message": "Timed out waiting for approval",
+    }
+
+
 def dispatch_mcp_tool_call(
     tool_name: str,
     arguments: Dict[str, Any],
     config: Dict[str, Any],
     socket_requester: Optional[Callable[[str, Dict[str, Any], float], Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Dispatch an MCP `tools/call` invocation over the local `ha-oob-gate` Unix socket."""
-    is_default_requester = socket_requester is None
-    if socket_requester is None:
+    """Dispatch an MCP `tools/call` invocation over the local Unix socket or remote HTTPS broker."""
+    allowed_tools = _resolve_allowed_tools(config)
+    if allowed_tools is not None and tool_name not in allowed_tools:
+        return {
+            "content": [{"type": "text", "text": f"Tool '{tool_name}' is not permitted by allowed-tools policy"}],
+            "isError": True,
+        }
+
+    broker_url = (os.environ.get("HA_OOB_BROKER_URL", "") or str(config.get("broker_url", "") or "")).strip()
+    use_http = socket_requester is None and bool(broker_url)
+    is_default_requester = socket_requester is None and not use_http
+    if use_http:
+        token_file = os.environ.get("HA_OOB_TOKEN_FILE", "").strip()
+        cacert_path = (
+            os.environ.get("HA_OOB_CACERT", "").strip()
+            or str(config.get("tls_cert_path", "") or "").strip()
+        )
+        socket_requester = lambda _target, payload, req_timeout: send_http_broker_request(
+            broker_url,
+            payload,
+            req_timeout,
+            token_file=token_file,
+            cacert_path=cacert_path,
+        )
+    elif socket_requester is None:
         from .cli import send_unix_socket_request
 
         socket_requester = send_unix_socket_request
@@ -454,10 +706,16 @@ def handle_mcp_jsonrpc_message(
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
     if method == "tools/list":
+        allowed_tools = _resolve_allowed_tools(config)
+        tools = (
+            [t for t in MCP_TOOLS if t["name"] in allowed_tools]
+            if allowed_tools is not None
+            else MCP_TOOLS
+        )
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "result": {"tools": MCP_TOOLS},
+            "result": {"tools": tools},
         }
 
     if method == "tools/call":
