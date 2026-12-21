@@ -1303,7 +1303,12 @@ def make_http_handler(engine: GateEngine):
                 module_name = str(data.get("module", "k8s_token"))
                 params = data.get("params", data)
                 res = engine.submit_and_wait(module_name, params, caller, wait_seconds=0)
-                code = res.pop("code", 202 if res.get("status") == "pending" else 400)
+                default_code = (
+                    202
+                    if res.get("status") == "pending"
+                    else (200 if res.get("status") == "approved" else 400)
+                )
+                code = res.pop("code", default_code)
                 self._send_json(code, res)
                 return
 

@@ -1051,5 +1051,104 @@ class TestMcpStdioConcurrencyAndCancellation(unittest.TestCase):
             tmp_dir.cleanup()
 
 
+class TestAutoApproveHttp200(unittest.TestCase):
+    def test_auto_approved_github_token_returns_http_200_and_mcp_ok(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            key_path = os.path.join(tmp_dir, "app.pem")
+            with open(key_path, "w", encoding="utf-8") as kf:
+                kf.write("FAKE_PEM")
+            token_file = os.path.join(tmp_dir, "sa.token")
+            with open(token_file, "w", encoding="utf-8") as tf:
+                tf.write("test-sa-jwt")
+
+            cfg: Dict[str, Any] = {
+                "ha_url": "https://homeassistant.example.com",
+                "ha_trusted_ip": "192.0.2.10",
+                "webhook_id": "c" * 32,
+                "callback_host": "192.0.2.20",
+                "callback_port": 30843,
+                "tls_enabled": False,
+                "hmac_key_path": os.path.join(tmp_dir, "hmac.key"),
+                "audit_log_path": os.path.join(tmp_dir, "audit.log"),
+                "enabled_modules": ["github_token"],
+                "strict_enabled_modules": True,
+                "module_config": {
+                    "github_token": {
+                        "allowed_owners": ["example-org"],
+                        "app_id": "12345",
+                        "installation_id": "999",
+                        "private_key_path": key_path,
+                    }
+                },
+            }
+            engine = GateEngine(cfg)
+            server = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(engine))
+            broker_url = f"http://127.0.0.1:{server.server_address[1]}"
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+            caller = CallerInfo(
+                uid=0,
+                gid=0,
+                pid=0,
+                username="hermes-agent",
+                is_root=False,
+                source="http_k8s_token",
+                k8s_identity="system:serviceaccount:hermes:hermes-agent",
+            )
+
+            def fake_api(url: str, token: str, method: str = "GET", payload: Any = None):
+                if url.endswith("/access_tokens") and method == "POST":
+                    return 201, {"token": "ghs_auto_200_ok", "expires_at": "2026-12-20T22:00:00Z"}
+                if url.endswith("/topics"):
+                    return 200, {"names": ["oob-write"]}
+                if url.endswith("/properties/values"):
+                    return 200, []
+                return 204, {}
+
+            try:
+                with patch("ha_oob_gate.daemon.verify_k8s_bearer_token", return_value=(True, caller, "ok")), patch(
+                    "ha_oob_gate.modules.github_token.create_github_app_jwt", return_value="fake.jwt"
+                ), patch("ha_oob_gate.modules.github_token._github_api_request", side_effect=fake_api):
+                    # 1. Direct POST /v1/request returns HTTP 200 (not 400!)
+                    req = urllib.request.Request(
+                        f"{broker_url}/v1/request",
+                        data=json.dumps(
+                            {
+                                "module": "github_token",
+                                "params": {"repo": "example-org/app", "permission": "write", "reason": "push"},
+                            }
+                        ).encode("utf-8"),
+                        headers={"Authorization": "Bearer test-sa-jwt", "Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=5.0) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.assertEqual(body["status"], "approved")
+                    self.assertTrue(body["auto_approved"])
+                    self.assertEqual(body["token"], "ghs_auto_200_ok")
+
+                    # 2. MCP dispatch over HA_OOB_BROKER_URL sees isError=False and returns token
+                    env = {
+                        "HA_OOB_BROKER_URL": broker_url,
+                        "HA_OOB_TOKEN_FILE": token_file,
+                        "HA_OOB_ALLOWED_TOOLS": "oob_github_token",
+                    }
+                    with patch.dict(os.environ, env, clear=False):
+                        mcp_res = dispatch_mcp_tool_call(
+                            "oob_github_token",
+                            {"repo": "example-org/app", "permission": "write", "reason": "push via mcp"},
+                            cfg,
+                        )
+                    self.assertFalse(mcp_res["isError"])
+                    parsed = json.loads(mcp_res["content"][0]["text"])
+                    self.assertEqual(parsed["status"], "approved")
+                    self.assertTrue(parsed["auto_approved"])
+                    self.assertEqual(parsed["token"], "ghs_auto_200_ok")
+            finally:
+                server.shutdown()
+                server.server_close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
