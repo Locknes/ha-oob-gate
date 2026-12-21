@@ -73,12 +73,18 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "oob_github_token",
-        "description": "Request a tag-evaluated single-repo GitHub App token (`read` or `write`) or root vault PAT.",
+        "description": (
+            "Request a tag-evaluated single-repo GitHub App token (`read` or `write`) or root vault PAT. "
+            "Use permission='write' for git push / creating or merging PRs ('read' is clone/fetch only), and "
+            "set workflows=true when creating or modifying .github/workflows/*. NEVER write the token to "
+            ".git-credentials or .git/config; pass it via HTTP x-access-token extraheader (or hermes-gh). "
+            "Always call oob_revoke immediately when finished."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "Target repository in 'owner/repo' format"},
-                "permission": {"type": "string", "enum": ["read", "write"], "default": "write"},
+                "repo": {"type": "string", "description": "Target repository in exact 'owner/repo' format (e.g. 'example-org/my-app')"},
+                "permission": {"type": "string", "enum": ["read", "write"], "default": "write", "description": "'write' for push/PR/merge; 'read' for clone/fetch only"},
                 "workflows": {
                     "type": "boolean",
                     "default": False,
@@ -92,16 +98,18 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "oob_github_create_repo",
         "description": (
-            "Create a new GitHub repository ('owner/repo') gated by Home Assistant mobile approval, "
-            "automatically applying an initial OOB policy topic ('oob-oob' by default) with zero admin token exposure."
+            "Create a new GitHub repository in exact 'owner/repo' format (e.g. 'example-org/my-app') gated by "
+            "Home Assistant mobile approval, automatically applying an initial OOB policy topic ('oob-oob' by "
+            "default) with zero admin token exposure. For new app repos with CI workflows, pass oob_tier='write', "
+            "mint_token=true, and workflows=true in a single request. Always call oob_revoke immediately when finished."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "repo": {"type": "string", "description": "New repository name in 'owner/repo' format"},
+                "repo": {"type": "string", "description": "New repository name in exact 'owner/repo' format (e.g. 'example-org/my-app')"},
                 "visibility": {"type": "string", "enum": ["private", "public"], "default": "private"},
                 "description": {"type": "string", "description": "Optional repository description"},
-                "oob_tier": {"type": "string", "enum": ["oob", "read", "deny", "write"], "default": "oob"},
+                "oob_tier": {"type": "string", "enum": ["oob", "read", "deny", "write"], "default": "oob", "description": "Use 'write' for standalone app repos; 'oob' keeps every write phone-approved"},
                 "topics": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -115,7 +123,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "workflows": {
                     "type": "boolean",
                     "default": False,
-                    "description": "With mint_token=true, also include 'workflows: write' on the minted push token",
+                    "description": "With mint_token=true, also include 'workflows: write' on the minted push token for .github/workflows/*",
                 },
                 "reason": {"type": "string", "description": "Reason for creating this repository"},
             },
@@ -225,7 +233,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "oob_revoke",
-        "description": "Immediately revoke an active lease by `request_id` and `caller_nonce`.",
+        "description": "Immediately revoke an active lease by `request_id` and `caller_nonce`. Always call right after finishing with any minted token lease.",
         "inputSchema": {
             "type": "object",
             "properties": {
