@@ -917,6 +917,55 @@ class GateEngine:
             worker.join(timeout=0.025)
         return 200, {"status": "approved", "request_id": req_id, "message": "Elevation granted"}
 
+    def cancel_pending_request(self, req_id: str, caller_nonce: str = "") -> Tuple[int, Dict[str, Any]]:
+        """Cancel an active pending request matching `caller_nonce`, clean up state, and clear HA notification."""
+        if not req_id or not caller_nonce:
+            return 400, {"error": "Missing request_id or caller_nonce"}
+
+        with self.lock:
+            req_entry = self.active_requests.get(req_id)
+            if not req_entry:
+                return 404, {"error": "unknown request_id"}
+            expected_nonce = req_entry.get("caller_nonce", "")
+            if not expected_nonce or not hmac.compare_digest(caller_nonce, expected_nonce):
+                return 403, {"error": "invalid caller_nonce"}
+            if req_entry["status"] != "pending":
+                return 409, {"error": f"Request already resolved ({req_entry['status']})"}
+            req_entry["status"] = "cancelled"
+            req_entry["resolved_at"] = time.time()
+            self.active_requests.pop(req_id, None)
+            cond: threading.Condition = req_entry["condition"]
+            module_name = str(req_entry.get("module", ""))
+            mod = self.modules.get(module_name)
+            params = req_entry.get("params") or {}
+
+        if mod is not None:
+            mod.cleanup_pending_request(params)
+        with cond:
+            cond.notify_all()
+        clear_hostname = sanitize_text(self.config.get("hostname") or socket.gethostname(), max_len=128)
+        try:
+            trigger_ha_webhook(
+                self.config,
+                {
+                    "clear": True,
+                    "action": "clear_notification",
+                    "request_id": req_id,
+                    "tag": f"oob_{req_id}",
+                    "hostname": clear_hostname,
+                    "message": "clear_notification",
+                },
+            )
+        except Exception:
+            pass
+        emit_audit_event(
+            "request.cancelled",
+            self.config,
+            request_id=req_id,
+            module=module_name,
+        )
+        return 200, {"status": "cancelled", "request_id": req_id}
+
     def revoke_lease(self, req_id: str, caller_nonce: str = "") -> bool:
         with self.lock:
             lease = self.active_leases.get(req_id)
@@ -1256,6 +1305,19 @@ def make_http_handler(engine: GateEngine):
                 res = engine.submit_and_wait(module_name, params, caller, wait_seconds=0)
                 code = res.pop("code", 202 if res.get("status") == "pending" else 400)
                 self._send_json(code, res)
+                return
+
+            # 2b. Remote Caller Pending Request Cancellation (/v1/cancel)
+            if clean_path == "/v1/cancel":
+                ok, _, err = verify_k8s_bearer_token(self.headers.get("Authorization", ""), engine.config)
+                if not ok:
+                    self._send_json(401, {"error": err})
+                    return
+                code, resp = engine.cancel_pending_request(
+                    str(data.get("request_id", "")),
+                    str(data.get("caller_nonce", "")),
+                )
+                self._send_json(code, resp)
                 return
 
             # 3. Remote Lease Revocation (/v1/revoke)
