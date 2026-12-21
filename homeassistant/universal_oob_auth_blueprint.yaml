@@ -241,7 +241,7 @@ actions:
          and ((oob_ctx.deny_nonce | string) | length) == 64
          and (oob_ctx.cb_scheme | string) in ['https', 'http']
          and (oob_ctx.cb_host | string) in allowed_hosts
-         and (oob_ctx.cb_port | string) in ['8443', '8080'] }}
+         and (oob_ctx.cb_port | string) in ['8443', '8080', '30843'] }}
 
   - repeat:
       sequence:

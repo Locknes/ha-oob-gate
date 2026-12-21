@@ -104,7 +104,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         init_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.config)
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "ha-oob-gate")
         self.assertEqual(init_resp["result"]["serverInfo"]["version"], __version__)
-        self.assertEqual(__version__, "5.7.0")
+        self.assertEqual(__version__, "5.7.1")
 
         list_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, self.config)
         tool_names = {t["name"] for t in list_resp["result"]["tools"]}
@@ -769,7 +769,7 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         dot_accesses = set(re.findall(r"trigger\.json\.([A-Za-z_][A-Za-z0-9_]*)", bp_text))
         self.assertEqual(dot_accesses, {"get"}, f"Unsafe dot-attribute lookups on trigger.json: {dot_accesses}")
         self.assertIn("trigger.json.get('clear', false) == true", bp_text)
-        self.assertIn("(oob_ctx.cb_port | string) in ['8443', '8080']", bp_text)
+        self.assertIn("(oob_ctx.cb_port | string) in ['8443', '8080', '30843']", bp_text)
         self.assertIn("wait.trigger.event.context.user_id", bp_text)
 
         # 2. Full Home Assistant `parse_result=True` (`ast.literal_eval`) template simulation when PyYAML + Jinja2 exist
@@ -864,6 +864,34 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
         self.assertTrue(ha_render(actions[0]["value_template"], ctx_req))
         self.assertFalse(ha_render(actions[1]["if"][0]["value_template"], ctx_req))
         self.assertTrue(ha_render(actions[2]["value_template"], ctx_req))
+        ctx_port_30843 = eval_variables(
+            {
+                "request_id": "9fd23265-b6c9-4644-bbc1-081a955a0447",
+                "approve_nonce": approve_nonce,
+                "deny_nonce": deny_nonce,
+                "module": "k8s_token",
+                "verify_code": "0E12",
+                "hostname": "bastion-host",
+                "callback_scheme": "https",
+                "callback_host": "192.0.2.20",
+                "callback_port": 30843,
+            }
+        )
+        self.assertTrue(ha_render(actions[2]["value_template"], ctx_port_30843))
+        ctx_port_9999 = eval_variables(
+            {
+                "request_id": "9fd23265-b6c9-4644-bbc1-081a955a0447",
+                "approve_nonce": approve_nonce,
+                "deny_nonce": deny_nonce,
+                "module": "k8s_token",
+                "verify_code": "0E12",
+                "hostname": "bastion-host",
+                "callback_scheme": "https",
+                "callback_host": "192.0.2.20",
+                "callback_port": 9999,
+            }
+        )
+        self.assertFalse(ha_render(actions[2]["value_template"], ctx_port_9999))
         self.assertEqual(ctx_req["approve_btn_title"], "Approve [0E12]")
         notify_step = actions[3]["repeat"]["sequence"][1]
         self.assertEqual(ha_render(notify_step["data"]["data"]["critical_text"], ctx_req), "#0E12")

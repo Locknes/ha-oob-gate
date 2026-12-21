@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import ssl
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+import urllib.error
 import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, List
 from unittest.mock import patch
@@ -24,11 +28,12 @@ REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from ha_oob_gate.daemon import GateEngine
+from ha_oob_gate.daemon import GateEngine, make_http_handler
 from ha_oob_gate.mcp_server import (
     _build_http_ssl_context,
     dispatch_mcp_tool_call,
     handle_mcp_jsonrpc_message,
+    run_mcp_stdio_server,
     send_http_broker_request,
 )
 from ha_oob_gate.modules import CallerInfo, discover_modules
@@ -739,6 +744,311 @@ class TestStrictEnabledModules(unittest.TestCase):
 
             strict_engine = GateEngine(dict(base_cfg, strict_enabled_modules=True))
             self.assertEqual(set(strict_engine.modules.keys()), {"github_repo_create"})
+
+
+class TestCancelPendingRequestEndpoint(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.config: Dict[str, Any] = {
+            "ha_url": "https://homeassistant.example.com",
+            "ha_trusted_ip": "192.0.2.10",
+            "webhook_id": "a" * 32,
+            "callback_host": "192.0.2.20",
+            "callback_port": 30843,
+            "tls_enabled": False,
+            "hmac_key_path": os.path.join(self.tmp_dir.name, "hmac.key"),
+            "audit_log_path": os.path.join(self.tmp_dir.name, "audit.log"),
+            "enabled_modules": ["generic_confirm"],
+            "strict_enabled_modules": True,
+            "timeout_seconds": 900,
+        }
+        self.engine = GateEngine(self.config)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(self.engine))
+        self.port = self.server.server_address[1]
+        self.broker_url = f"http://127.0.0.1:{self.port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.caller = CallerInfo(
+            uid=0,
+            gid=0,
+            pid=0,
+            username="hermes-agent",
+            is_root=False,
+            source="http_k8s_token",
+            k8s_identity="system:serviceaccount:hermes:hermes-agent",
+        )
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.tmp_dir.cleanup()
+
+    def _post_cancel(self, payload: Dict[str, Any]) -> tuple[int, Dict[str, Any]]:
+        req = urllib.request.Request(
+            f"{self.broker_url}/v1/cancel",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Authorization": "Bearer test-sa-jwt", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            return e.code, json.loads(e.read().decode("utf-8"))
+
+    def test_cancel_endpoint_auth_wakes_poller_cleans_up_and_clears_ha(self) -> None:
+        webhooks: List[Dict[str, Any]] = []
+        cleaned: List[Dict[str, Any]] = []
+        mod = self.engine.modules["generic_confirm"]
+
+        with patch("ha_oob_gate.daemon.trigger_ha_webhook", side_effect=lambda _c, p: (webhooks.append(p) or True)), patch(
+            "ha_oob_gate.daemon.verify_k8s_bearer_token", return_value=(True, self.caller, "ok")
+        ), patch.object(mod, "cleanup_pending_request", side_effect=lambda p: cleaned.append(p)):
+            submitted = self.engine.submit_and_wait(
+                "generic_confirm",
+                {"summary": "Deploy test", "reason": "Verify cancel"},
+                self.caller,
+                wait_seconds=0,
+            )
+            self.assertEqual(submitted["status"], "pending")
+            req_id = submitted["request_id"]
+            caller_nonce = submitted["caller_nonce"]
+
+            # Start long-poll GET /v1/requests/<id>?wait=20
+            poll_result: Dict[str, Any] = {}
+            poll_done = threading.Event()
+
+            def _poller() -> None:
+                url = (
+                    f"{self.broker_url}/v1/requests/{urllib.parse.quote(req_id, safe='')}"
+                    f"?caller_nonce={urllib.parse.quote(caller_nonce, safe='')}&wait=20"
+                )
+                with urllib.request.urlopen(url, timeout=10.0) as resp:
+                    poll_result["code"] = resp.status
+                    poll_result["body"] = json.loads(resp.read().decode("utf-8"))
+                poll_done.set()
+
+            t = threading.Thread(target=_poller, daemon=True)
+            t.start()
+            time.sleep(0.15)
+
+            # Wrong caller_nonce -> 403
+            code_bad, _ = self._post_cancel({"request_id": req_id, "caller_nonce": "wrong"})
+            self.assertEqual(code_bad, 403)
+            self.assertFalse(poll_done.is_set())
+
+            # Unknown request_id -> 404
+            code_missing, _ = self._post_cancel({"request_id": "00000000-0000-0000-0000-000000000000", "caller_nonce": caller_nonce})
+            self.assertEqual(code_missing, 404)
+
+            # Valid cancel -> 200, wakes poller in < 2s, calls cleanup_pending_request, sends clear webhook
+            t0 = time.monotonic()
+            code_ok, body_ok = self._post_cancel({"request_id": req_id, "caller_nonce": caller_nonce})
+            self.assertEqual(code_ok, 200)
+            self.assertEqual(body_ok["status"], "cancelled")
+            self.assertTrue(poll_done.wait(timeout=2.0), "Poller did not wake within 2s of cancel")
+            self.assertLess(time.monotonic() - t0, 2.0)
+            self.assertEqual(poll_result["code"], 200)
+            self.assertEqual(poll_result["body"]["status"], "cancelled")
+            self.assertEqual(len(cleaned), 1)
+            clear_hooks = [w for w in webhooks if w.get("clear") is True and w.get("request_id") == req_id]
+            self.assertEqual(len(clear_hooks), 1)
+
+
+class _QueueStdin:
+    def __init__(self) -> None:
+        self._q: queue.Queue[str | None] = queue.Queue()
+
+    def send(self, obj: Dict[str, Any]) -> None:
+        self._q.put(json.dumps(obj) + "\n")
+
+    def close(self) -> None:
+        self._q.put(None)
+
+    def __iter__(self):
+        while True:
+            item = self._q.get()
+            if item is None:
+                return
+            yield item
+
+
+class _QueueStdout:
+    def __init__(self) -> None:
+        self._q: queue.Queue[Dict[str, Any]] = queue.Queue()
+        self.all_messages: List[Dict[str, Any]] = []
+        self._buf = ""
+
+    def write(self, data: str) -> int:
+        self._buf += data
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            line = line.strip()
+            if line:
+                msg = json.loads(line)
+                self.all_messages.append(msg)
+                self._q.put(msg)
+        return len(data)
+
+    def flush(self) -> None:
+        return
+
+    def recv(self, timeout: float = 3.0) -> Dict[str, Any]:
+        return self._q.get(timeout=timeout)
+
+
+class TestMcpStdioConcurrencyAndCancellation(unittest.TestCase):
+    def test_stdio_concurrent_dispatch_and_notification_cancel(self) -> None:
+        cfg = {
+            "socket_path": "/nonexistent/test.sock",
+            "timeout_seconds": 30,
+        }
+        call1_started = threading.Event()
+        call1_release = threading.Event()
+
+        def fake_requester(_sock: str, payload: Dict[str, Any], _timeout: float) -> Dict[str, Any]:
+            reason = (payload.get("params") or {}).get("reason", "")
+            if reason == "slow":
+                call1_started.set()
+                call1_release.wait(timeout=5.0)
+                return {"status": "approved", "summary": "slow-done"}
+            return {"status": "approved", "summary": "fast-done"}
+
+        stdin = _QueueStdin()
+        stdout = _QueueStdout()
+        srv = threading.Thread(
+            target=run_mcp_stdio_server,
+            kwargs={"config": cfg, "stdin": stdin, "stdout": stdout, "socket_requester": fake_requester},
+            daemon=True,
+        )
+        srv.start()
+
+        with patch.dict(os.environ, {"HA_OOB_BROKER_URL": "", "HA_OOB_ALLOWED_TOOLS": ""}, clear=False):
+            # 1. Start slow tool call #1
+            stdin.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "oob_confirm", "arguments": {"summary": "s1", "reason": "slow"}},
+                }
+            )
+            self.assertTrue(call1_started.wait(timeout=2.0))
+
+            # 2. While #1 is blocked, ping (#2) and fast tools/call (#3) must complete immediately
+            stdin.send({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+            stdin.send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "oob_confirm", "arguments": {"summary": "s3", "reason": "fast"}},
+                }
+            )
+            r_a = stdout.recv(timeout=2.0)
+            r_b = stdout.recv(timeout=2.0)
+            self.assertEqual({r_a["id"], r_b["id"]}, {2, 3})
+
+            # 3. Cancel #1, release it, and verify stale response for id=1 is suppressed
+            stdin.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+            time.sleep(0.1)
+            call1_release.set()
+            time.sleep(0.2)
+            stdin.close()
+            srv.join(timeout=2.0)
+
+        self.assertNotIn(1, [m.get("id") for m in stdout.all_messages])
+
+    def test_stdio_http_broker_mode_sends_cancel_and_unblocks(self) -> None:
+        tmp_dir = tempfile.TemporaryDirectory()
+        token_file = os.path.join(tmp_dir.name, "sa.token")
+        with open(token_file, "w", encoding="utf-8") as tf:
+            tf.write("test-sa-jwt")
+
+        cfg: Dict[str, Any] = {
+            "ha_url": "https://homeassistant.example.com",
+            "ha_trusted_ip": "192.0.2.10",
+            "webhook_id": "b" * 32,
+            "callback_host": "192.0.2.20",
+            "callback_port": 30843,
+            "tls_enabled": False,
+            "hmac_key_path": os.path.join(tmp_dir.name, "hmac.key"),
+            "audit_log_path": os.path.join(tmp_dir.name, "audit.log"),
+            "enabled_modules": ["generic_confirm"],
+            "strict_enabled_modules": True,
+            "timeout_seconds": 900,
+        }
+        engine = GateEngine(cfg)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(engine))
+        broker_url = f"http://127.0.0.1:{server.server_address[1]}"
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        caller = CallerInfo(
+            uid=0,
+            gid=0,
+            pid=0,
+            username="hermes-agent",
+            is_root=False,
+            source="http_k8s_token",
+            k8s_identity="system:serviceaccount:hermes:hermes-agent",
+        )
+        submitted_evt = threading.Event()
+        cleared_evt = threading.Event()
+        webhooks: List[Dict[str, Any]] = []
+
+        def _fake_wh(_c: Dict[str, Any], payload: Dict[str, Any]) -> bool:
+            webhooks.append(payload)
+            if payload.get("clear") is True:
+                cleared_evt.set()
+            else:
+                submitted_evt.set()
+            return True
+
+        stdin = _QueueStdin()
+        stdout = _QueueStdout()
+        env = {
+            "HA_OOB_BROKER_URL": broker_url,
+            "HA_OOB_TOKEN_FILE": token_file,
+            "HA_OOB_ALLOWED_TOOLS": "oob_confirm",
+        }
+        try:
+            with patch.dict(os.environ, env, clear=False), patch(
+                "ha_oob_gate.daemon.trigger_ha_webhook", side_effect=_fake_wh
+            ), patch("ha_oob_gate.daemon.verify_k8s_bearer_token", return_value=(True, caller, "ok")):
+                srv = threading.Thread(
+                    target=run_mcp_stdio_server,
+                    kwargs={"config": cfg, "stdin": stdin, "stdout": stdout},
+                    daemon=True,
+                )
+                srv.start()
+
+                stdin.send(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 10,
+                        "method": "tools/call",
+                        "params": {"name": "oob_confirm", "arguments": {"summary": "Deploy", "reason": "Cancel test"}},
+                    }
+                )
+                self.assertTrue(submitted_evt.wait(timeout=3.0))
+
+                # Ensure ping completes while request #10 is pending on the broker
+                stdin.send({"jsonrpc": "2.0", "id": 11, "method": "ping"})
+                ping_resp = stdout.recv(timeout=2.0)
+                self.assertEqual(ping_resp["id"], 11)
+
+                # Cancel #10 -> must send POST /v1/cancel and trigger clear webhook promptly
+                stdin.send({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 10}})
+                self.assertTrue(cleared_evt.wait(timeout=3.0), "Broker did not receive POST /v1/cancel")
+                time.sleep(0.2)
+                stdin.close()
+                srv.join(timeout=3.0)
+
+            self.assertNotIn(10, [m.get("id") for m in stdout.all_messages])
+            self.assertEqual(engine.active_requests, {})
+        finally:
+            server.shutdown()
+            server.server_close()
+            tmp_dir.cleanup()
 
 
 if __name__ == "__main__":

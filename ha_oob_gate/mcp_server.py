@@ -16,6 +16,7 @@ import os
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -311,12 +312,51 @@ def _normalize_http_error(code: int, data: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+def _send_http_cancel_request(
+    broker_url: str,
+    req_id: str,
+    caller_nonce: str,
+    token_file: str = "",
+    cacert_path: str = "",
+) -> None:
+    """Best-effort `POST /v1/cancel` to unblock pollers and clear stale HA notifications."""
+    base_url = broker_url.strip().rstrip("/")
+    if not base_url.startswith(("https://", "http://")) or not req_id or not caller_nonce:
+        return
+    eff_token_file = (
+        token_file.strip()
+        or os.environ.get("HA_OOB_TOKEN_FILE", DEFAULT_SA_TOKEN_FILE).strip()
+    )
+    try:
+        with open(eff_token_file, "r", encoding="utf-8") as tf:
+            bearer_token = tf.read().strip()
+        if not bearer_token:
+            return
+        ssl_ctx = _build_http_ssl_context(base_url, cacert_path.strip())
+        _http_json_request(
+            f"{base_url}/v1/cancel",
+            timeout=5.0,
+            ssl_ctx=ssl_ctx,
+            method="POST",
+            headers={
+                "Authorization": f"Bearer {bearer_token}",
+                "Content-Type": "application/json",
+            },
+            payload={"request_id": req_id, "caller_nonce": caller_nonce},
+        )
+    except Exception:
+        # Older brokers (e.g. v5.7.0) return 404 or may be unreachable; degrade gracefully.
+        return
+
+
 def send_http_broker_request(
     broker_url: str,
     payload: Dict[str, Any],
     timeout: float,
     token_file: str = "",
     cacert_path: str = "",
+    cancel_event: Optional[threading.Event] = None,
+    on_pending_request: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     """
     Dispatch an MCP broker request over HTTP/HTTPS using only stdlib (`urllib.request` + `ssl`).
@@ -381,6 +421,9 @@ def send_http_broker_request(
     if action != "module_request":
         return {"status": "error", "code": 400, "message": f"Unsupported HTTP broker action '{action}'"}
 
+    if cancel_event is not None and cancel_event.is_set():
+        return {"status": "cancelled", "message": "Request cancelled by client"}
+
     deadline = time.monotonic() + max(0.0, float(timeout))
     code, init_data = _http_json_request(
         f"{base_url}/v1/request",
@@ -403,11 +446,31 @@ def send_http_broker_request(
     if not req_id or not caller_nonce:
         return {"status": "error", "code": 502, "message": "Broker returned 202 without request_id or caller_nonce"}
 
+    if on_pending_request is not None:
+        on_pending_request(req_id, caller_nonce)
+
+    if cancel_event is not None and cancel_event.is_set():
+        _send_http_cancel_request(base_url, req_id, caller_nonce, eff_token_file, cacert_path)
+        return {
+            "status": "cancelled",
+            "request_id": req_id,
+            "caller_nonce": caller_nonce,
+            "message": "Request cancelled by client",
+        }
+
     quoted_req_id = urllib.parse.quote(req_id, safe="")
     quoted_nonce = urllib.parse.quote(caller_nonce, safe="")
     poll_url = f"{base_url}/v1/requests/{quoted_req_id}?caller_nonce={quoted_nonce}&wait=20"
 
     while time.monotonic() < deadline:
+        if cancel_event is not None and cancel_event.is_set():
+            _send_http_cancel_request(base_url, req_id, caller_nonce, eff_token_file, cacert_path)
+            return {
+                "status": "cancelled",
+                "request_id": req_id,
+                "caller_nonce": caller_nonce,
+                "message": "Request cancelled by client",
+            }
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
@@ -419,13 +482,38 @@ def send_http_broker_request(
                 method="GET",
             )
         except (TimeoutError, socket.timeout):
+            if cancel_event is not None and cancel_event.is_set():
+                _send_http_cancel_request(base_url, req_id, caller_nonce, eff_token_file, cacert_path)
+                return {
+                    "status": "cancelled",
+                    "request_id": req_id,
+                    "caller_nonce": caller_nonce,
+                    "message": "Request cancelled by client",
+                }
             if time.monotonic() < deadline:
                 continue
             break
         except urllib.error.URLError as e:
+            if cancel_event is not None and cancel_event.is_set():
+                _send_http_cancel_request(base_url, req_id, caller_nonce, eff_token_file, cacert_path)
+                return {
+                    "status": "cancelled",
+                    "request_id": req_id,
+                    "caller_nonce": caller_nonce,
+                    "message": "Request cancelled by client",
+                }
             if isinstance(e.reason, (TimeoutError, socket.timeout)) and time.monotonic() < deadline:
                 continue
             raise
+
+        if cancel_event is not None and cancel_event.is_set():
+            _send_http_cancel_request(base_url, req_id, caller_nonce, eff_token_file, cacert_path)
+            return {
+                "status": "cancelled",
+                "request_id": req_id,
+                "caller_nonce": caller_nonce,
+                "message": "Request cancelled by client",
+            }
 
         if not (200 <= poll_code < 300):
             err_data = _normalize_http_error(poll_code, pdata)
@@ -466,6 +554,8 @@ def dispatch_mcp_tool_call(
     arguments: Dict[str, Any],
     config: Dict[str, Any],
     socket_requester: Optional[Callable[[str, Dict[str, Any], float], Dict[str, Any]]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_pending_request: Optional[Callable[[str, str], None]] = None,
 ) -> Dict[str, Any]:
     """Dispatch an MCP `tools/call` invocation over the local Unix socket or remote HTTPS broker."""
     allowed_tools = _resolve_allowed_tools(config)
@@ -490,6 +580,8 @@ def dispatch_mcp_tool_call(
             req_timeout,
             token_file=token_file,
             cacert_path=cacert_path,
+            cancel_event=cancel_event,
+            on_pending_request=on_pending_request,
         )
     elif socket_requester is None:
         from .cli import send_unix_socket_request
@@ -683,6 +775,8 @@ def handle_mcp_jsonrpc_message(
     msg: Dict[str, Any],
     config: Dict[str, Any],
     socket_requester: Optional[Callable[[str, Dict[str, Any], float], Dict[str, Any]]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_pending_request: Optional[Callable[[str, str], None]] = None,
 ) -> Optional[Dict[str, Any]]:
     """Process a single JSON-RPC 2.0 MCP message and return the response dict (or None for notifications)."""
     method = msg.get("method", "")
@@ -723,7 +817,14 @@ def handle_mcp_jsonrpc_message(
         tool_name = str(params.get("name", ""))
         arguments = params.get("arguments") or {}
         try:
-            call_res = dispatch_mcp_tool_call(tool_name, arguments, config, socket_requester=socket_requester)
+            call_res = dispatch_mcp_tool_call(
+                tool_name,
+                arguments,
+                config,
+                socket_requester=socket_requester,
+                cancel_event=cancel_event,
+                on_pending_request=on_pending_request,
+            )
             return {"jsonrpc": "2.0", "id": msg_id, "result": call_res}
         except Exception as e:
             return {
@@ -745,18 +846,158 @@ def handle_mcp_jsonrpc_message(
 handle_mcp_request = handle_mcp_jsonrpc_message
 
 
-def run_mcp_stdio_server(config: Optional[Dict[str, Any]] = None) -> None:
-    """Run the line-delimited JSON-RPC 2.0 MCP stdio server."""
+def run_mcp_stdio_server(
+    config: Optional[Dict[str, Any]] = None,
+    stdin: Any = None,
+    stdout: Any = None,
+    socket_requester: Optional[Callable[[str, Dict[str, Any], float], Dict[str, Any]]] = None,
+) -> None:
+    """Run the line-delimited JSON-RPC 2.0 MCP stdio server with concurrent `tools/call` dispatch."""
     cfg = config or load_config()
-    for raw_line in sys.stdin:
-        line = raw_line.strip()
-        if not line:
-            continue
-        try:
-            msg = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        resp = handle_mcp_jsonrpc_message(msg, cfg)
-        if resp is not None:
-            sys.stdout.write(json.dumps(resp) + "\n")
-            sys.stdout.flush()
+    in_stream = stdin if stdin is not None else sys.stdin
+    out_stream = stdout if stdout is not None else sys.stdout
+    write_lock = threading.Lock()
+    inflight_lock = threading.Lock()
+    inflight: Dict[Any, Dict[str, Any]] = {}
+    worker_sem = threading.BoundedSemaphore(16)
+
+    def _write_json(resp: Dict[str, Any]) -> None:
+        with write_lock:
+            out_stream.write(json.dumps(resp) + "\n")
+            out_stream.flush()
+
+    def _fire_cancel_async(entry: Dict[str, Any]) -> None:
+        with inflight_lock:
+            req_id = str(entry.get("req_id", ""))
+            caller_nonce = str(entry.get("caller_nonce", ""))
+            if not req_id or not caller_nonce or entry.get("cancel_sent"):
+                return
+            entry["cancel_sent"] = True
+        broker_url = (os.environ.get("HA_OOB_BROKER_URL", "") or str(cfg.get("broker_url", "") or "")).strip()
+        if socket_requester is not None or not broker_url:
+            return
+        token_file = os.environ.get("HA_OOB_TOKEN_FILE", "").strip()
+        cacert_path = (
+            os.environ.get("HA_OOB_CACERT", "").strip()
+            or str(cfg.get("tls_cert_path", "") or "").strip()
+        )
+        threading.Thread(
+            target=_send_http_cancel_request,
+            args=(broker_url, req_id, caller_nonce, token_file, cacert_path),
+            daemon=True,
+        ).start()
+
+    try:
+        for raw_line in in_stream:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                msg = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+
+            method = msg.get("method", "")
+            msg_id = msg.get("id")
+
+            if method == "notifications/cancelled":
+                params = msg.get("params") or {}
+                if isinstance(params, dict):
+                    cancel_id = params.get("requestId")
+                    try:
+                        with inflight_lock:
+                            entry = inflight.get(cancel_id)
+                    except TypeError:
+                        entry = None
+                    if entry is not None:
+                        entry["cancel_event"].set()
+                        _fire_cancel_async(entry)
+                continue
+
+            if method == "tools/call" and msg_id is not None:
+                if not worker_sem.acquire(blocking=False):
+                    _write_json(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": msg_id,
+                            "result": {
+                                "content": [{"type": "text", "text": "Too many concurrent MCP tool calls"}],
+                                "isError": True,
+                            },
+                        }
+                    )
+                    continue
+
+                cancel_event = threading.Event()
+                entry: Dict[str, Any] = {
+                    "cancel_event": cancel_event,
+                    "req_id": "",
+                    "caller_nonce": "",
+                    "cancel_sent": False,
+                }
+                try:
+                    with inflight_lock:
+                        inflight[msg_id] = entry
+                    track_id = True
+                except TypeError:
+                    track_id = False
+
+                def _on_pending(req_id: str, caller_nonce: str, _entry: Dict[str, Any] = entry) -> None:
+                    with inflight_lock:
+                        _entry["req_id"] = req_id
+                        _entry["caller_nonce"] = caller_nonce
+                        already_cancelled = _entry["cancel_event"].is_set()
+                    if already_cancelled:
+                        _fire_cancel_async(_entry)
+
+                def _worker(
+                    _msg: Dict[str, Any] = msg,
+                    _msg_id: Any = msg_id,
+                    _entry: Dict[str, Any] = entry,
+                    _track_id: bool = track_id,
+                ) -> None:
+                    try:
+                        resp = handle_mcp_jsonrpc_message(
+                            _msg,
+                            cfg,
+                            socket_requester=socket_requester,
+                            cancel_event=_entry["cancel_event"],
+                            on_pending_request=_on_pending,
+                        )
+                        if resp is not None and not _entry["cancel_event"].is_set():
+                            _write_json(resp)
+                    except Exception as exc:
+                        if not _entry["cancel_event"].is_set():
+                            _write_json(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "id": _msg_id,
+                                    "result": {
+                                        "content": [
+                                            {"type": "text", "text": f"Error communicating with ha-oob-gate daemon: {exc}"}
+                                        ],
+                                        "isError": True,
+                                    },
+                                }
+                            )
+                    finally:
+                        if _track_id:
+                            with inflight_lock:
+                                if inflight.get(_msg_id) is _entry:
+                                    inflight.pop(_msg_id, None)
+                        worker_sem.release()
+
+                threading.Thread(target=_worker, daemon=True).start()
+                continue
+
+            resp = handle_mcp_jsonrpc_message(msg, cfg, socket_requester=socket_requester)
+            if resp is not None:
+                _write_json(resp)
+    finally:
+        with inflight_lock:
+            remaining = list(inflight.values())
+        for entry in remaining:
+            entry["cancel_event"].set()
+            _fire_cancel_async(entry)
