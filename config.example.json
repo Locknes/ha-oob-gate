@@ -6,6 +6,7 @@
   "callback_host": "192.0.2.20",
   "listen_port": 8443,
   "tls_enabled": true,
+  "tls_allow_plaintext_fallback": false,
   "tls_cert_path": "/etc/ha-sudo/tls.crt",
   "tls_key_path": "/etc/ha-sudo/tls.key",
   "timeout_seconds": 900,

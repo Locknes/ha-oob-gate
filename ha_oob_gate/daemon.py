@@ -199,28 +199,32 @@ def create_tls_context(config: Dict[str, Any]) -> ssl.SSLContext:
 
 
 class _DualModeTLSSocketWrapper:
-    """Socket wrapper enforcing TLS ClientHello (0x16) via MSG_PEEK unless `allow_plaintext_fallback` is True."""
+    """Socket wrapper enforcing TLS ClientHello (0x16) and bounded handshake timeout via MSG_PEEK."""
 
     def __init__(
         self,
         raw_sock: socket.socket,
         ssl_ctx: ssl.SSLContext,
         allow_plaintext_fallback: bool = False,
+        handshake_timeout: float = 5.0,
     ):
         self._sock = raw_sock
         self._ctx = ssl_ctx
         self._allow_plaintext_fallback = bool(allow_plaintext_fallback)
+        self._handshake_timeout = max(0.05, float(handshake_timeout))
 
     def accept(self):
         conn, addr = self._sock.accept()
         try:
             prev_timeout = conn.gettimeout()
-            conn.settimeout(5.0)
+            conn.settimeout(self._handshake_timeout)
             first = conn.recv(1, socket.MSG_PEEK)
-            conn.settimeout(prev_timeout)
             if first == b"\x16":
-                return self._ctx.wrap_socket(conn, server_side=True), addr
+                tls_conn = self._ctx.wrap_socket(conn, server_side=True)
+                tls_conn.settimeout(prev_timeout)
+                return tls_conn, addr
             if self._allow_plaintext_fallback and first:
+                conn.settimeout(prev_timeout)
                 return conn, addr
             raise ssl.SSLError("Plaintext HTTP or non-TLS connection rejected on TLS-enabled listener")
         except OSError:
@@ -246,10 +250,12 @@ def wrap_http_server_tls(http_server: ThreadingHTTPServer, config: Dict[str, Any
         return False
     ctx = create_tls_context(config)
     allow_plaintext = bool(config.get("tls_allow_plaintext_fallback", False))
+    handshake_timeout = float(config.get("tls_handshake_timeout_seconds", 5.0) or 5.0)
     http_server.socket = _DualModeTLSSocketWrapper(
         http_server.socket,
         ctx,
         allow_plaintext_fallback=allow_plaintext,
+        handshake_timeout=handshake_timeout,
     )  # type: ignore[assignment]
     return True
 

@@ -315,6 +315,7 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
         dual_cfg["tls_enabled"] = True
         dual_cfg["tls_cert_path"] = cert_path
         dual_cfg["tls_key_path"] = key_path
+        dual_cfg["tls_handshake_timeout_seconds"] = 0.25
 
         tls_ctx = create_tls_context(dual_cfg)
         self.assertEqual(tls_ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
@@ -362,6 +363,21 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
                     f"http://127.0.0.1:{port}/v1/requests/{req_id}?caller_nonce={caller_nonce}&wait=0",
                     timeout=3,
                 )
+
+            # Stalled TLS ClientHello (sends 0x16 byte then stalls) MUST time out in ~0.25s without wedging the accept loop
+            stalled_tls = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            try:
+                t_stall = time.monotonic()
+                stalled_tls.sendall(b"\x16")
+                stalled_tls.settimeout(2.0)
+                try:
+                    stall_eof = stalled_tls.recv(64)
+                    self.assertEqual(stall_eof, b"")
+                except ConnectionError:
+                    pass
+                self.assertLess(time.monotonic() - t_stall, 1.5)
+            finally:
+                stalled_tls.close()
 
             # Poll GET /v1/requests/<id> with URL-encoded query parameters (`%30` -> `0`) over TLS
             poll_req = urllib.request.Request(
