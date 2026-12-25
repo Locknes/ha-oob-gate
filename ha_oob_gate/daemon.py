@@ -199,11 +199,17 @@ def create_tls_context(config: Dict[str, Any]) -> ssl.SSLContext:
 
 
 class _DualModeTLSSocketWrapper:
-    """Socket wrapper that auto-detects TLS ClientHello (0x16) vs plain HTTP via MSG_PEEK."""
+    """Socket wrapper enforcing TLS ClientHello (0x16) via MSG_PEEK unless `allow_plaintext_fallback` is True."""
 
-    def __init__(self, raw_sock: socket.socket, ssl_ctx: ssl.SSLContext):
+    def __init__(
+        self,
+        raw_sock: socket.socket,
+        ssl_ctx: ssl.SSLContext,
+        allow_plaintext_fallback: bool = False,
+    ):
         self._sock = raw_sock
         self._ctx = ssl_ctx
+        self._allow_plaintext_fallback = bool(allow_plaintext_fallback)
 
     def accept(self):
         conn, addr = self._sock.accept()
@@ -214,24 +220,37 @@ class _DualModeTLSSocketWrapper:
             conn.settimeout(prev_timeout)
             if first == b"\x16":
                 return self._ctx.wrap_socket(conn, server_side=True), addr
-            return conn, addr
-        except Exception:
+            if self._allow_plaintext_fallback and first:
+                return conn, addr
+            raise ssl.SSLError("Plaintext HTTP or non-TLS connection rejected on TLS-enabled listener")
+        except OSError:
             try:
                 conn.close()
             except Exception:
                 pass
             raise
+        except Exception as exc:
+            try:
+                conn.close()
+            except Exception:
+                pass
+            raise ssl.SSLError(f"TLS accept failed: {exc}") from exc
 
     def __getattr__(self, name: str):
         return getattr(self._sock, name)
 
 
 def wrap_http_server_tls(http_server: ThreadingHTTPServer, config: Dict[str, Any]) -> bool:
-    """Wrap `ThreadingHTTPServer.socket` in dual-mode TLS/HTTP when `tls_enabled` is True."""
+    """Wrap `ThreadingHTTPServer.socket` in TLS when `tls_enabled` is True (rejecting cleartext HTTP by default)."""
     if not config.get("tls_enabled", True):
         return False
     ctx = create_tls_context(config)
-    http_server.socket = _DualModeTLSSocketWrapper(http_server.socket, ctx)  # type: ignore[assignment]
+    allow_plaintext = bool(config.get("tls_allow_plaintext_fallback", False))
+    http_server.socket = _DualModeTLSSocketWrapper(
+        http_server.socket,
+        ctx,
+        allow_plaintext_fallback=allow_plaintext,
+    )  # type: ignore[assignment]
     return True
 
 
@@ -1063,10 +1082,28 @@ class GateEngine:
 
 
 def verify_k8s_bearer_token(auth_header: str, config: Dict[str, Any]) -> Tuple[bool, CallerInfo, str]:
-    """Authenticate an HTTP caller via the Kubernetes TokenReview API."""
+    """Authenticate an HTTP caller via the Kubernetes TokenReview API against non-empty `allowed_k8s_callers`."""
     if not auth_header.startswith("Bearer "):
         return False, CallerInfo(-1, -1, -1, "anonymous", False), "Missing Bearer token"
     caller_jwt = auth_header[len("Bearer "):].strip()
+    if not caller_jwt:
+        return False, CallerInfo(-1, -1, -1, "anonymous", False), "Missing Bearer token"
+
+    raw_allowed = config.get("allowed_k8s_callers")
+    if not isinstance(raw_allowed, list):
+        return (
+            False,
+            CallerInfo(-1, -1, -1, "anonymous", False),
+            "Remote K8s callers disabled: allowed_k8s_callers must be a non-empty list (failing closed)",
+        )
+    allowed = {str(item).strip() for item in raw_allowed if isinstance(item, str) and str(item).strip()}
+    if not allowed:
+        return (
+            False,
+            CallerInfo(-1, -1, -1, "anonymous", False),
+            "Remote K8s callers disabled: allowed_k8s_callers is empty (failing closed)",
+        )
+
     try:
         tr = k8s_api_request(
             "POST",
@@ -1077,10 +1114,13 @@ def verify_k8s_bearer_token(auth_header: str, config: Dict[str, Any]) -> Tuple[b
         status = tr.get("status", {})
         if not status.get("authenticated"):
             return False, CallerInfo(-1, -1, -1, "anonymous", False), "TokenReview: not authenticated"
-        username = status.get("user", {}).get("username", "")
-        allowed = set(config.get("allowed_k8s_callers", []))
-        if allowed and username not in allowed:
-            return False, CallerInfo(-1, -1, -1, username, False), f"Caller '{username}' is not in allowed_k8s_callers"
+        username = str(status.get("user", {}).get("username") or "").strip()
+        if not username or username not in allowed:
+            return (
+                False,
+                CallerInfo(-1, -1, -1, username or "anonymous", False),
+                f"Caller '{username}' is not in allowed_k8s_callers",
+            )
         return (
             True,
             CallerInfo(

@@ -19,6 +19,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from ha_oob_gate.cli import run_ssh_enforce
+from ha_oob_gate.command_policy import SAFE_SYSTEM_PATH
 from ha_oob_gate.daemon import GateEngine
 from ha_oob_gate.modules import CallerInfo
 
@@ -96,33 +97,106 @@ class TestSshGateModule(unittest.TestCase):
                     self.assertFalse(self.ssh_mod.validate({"command": "uptime"}, self.caller, self.config)[0])
 
     def test_run_ssh_enforce_sets_non_interactive_pagers_and_unit_name(self) -> None:
-        exec_user = []
-        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "systemctl status sshd", "SSH_CLIENT": "192.0.2.50 1234 22"}):
-            with patch(
-                "ha_oob_gate.cli.send_unix_socket_request",
-                return_value={"status": "approved", "max_runtime_seconds": 90, "unit_name": "ha-oob-ssh-testunit"},
-            ):
-                with patch("ha_oob_gate.cli.os.geteuid", return_value=1001):
-                    with patch("ha_oob_gate.cli._can_run_systemd_user_scope", return_value=True):
-                        with patch("os.execvp", side_effect=lambda p, a: exec_user.append((p, a, os.environ.get("SYSTEMD_PAGER")))):
-                            run_ssh_enforce(self.config)
+        # Verify format_notification displays Origin IP for both `client_ip` and `ssh_client` keys
+        notif_client_ip = self.ssh_mod.format_notification(
+            {"command": "uptime", "client_ip": "192.0.2.50"},
+            self.caller,
+            "AB12",
+            "bastion-01",
+            self.config,
+        )
+        self.assertIn("Origin IP: 192.0.2.50", notif_client_ip.message)
+        self.assertIn("192.0.2.50", notif_client_ip.denied_message)
 
-        prog, argv, pager_env = exec_user[0]
-        self.assertEqual(prog, "systemd-run")
+        # Create a shadowed user PATH directory containing user-owned `systemctl`, `uptime`, `systemd-run`, and `timeout`
+        shadow_dir = os.path.join(self.tmp_dir.name, "user_shadow_bin")
+        os.makedirs(shadow_dir, mode=0o755, exist_ok=True)
+        for shadow_name in ("systemctl", "uptime", "systemd-run", "timeout"):
+            p = os.path.join(shadow_dir, shadow_name)
+            with open(p, "w", encoding="utf-8") as sf:
+                sf.write("#!/bin/sh\necho SHADOWED\n")
+            os.chmod(p, 0o755)
+
+        fake_root_stat = os.stat_result((0o100755, 1, 1, 1, 0, 0, 100, 0, 0, 0))
+        sent_ipc_payloads = []
+        exec_user = []
+        poisoned_path = f"{shadow_dir}:/usr/bin:/bin"
+
+        def fake_ipc_systemctl(_sock, payload, timeout=None):
+            sent_ipc_payloads.append(payload)
+            return {
+                "status": "approved",
+                "max_runtime_seconds": 90,
+                "unit_name": "ha-oob-ssh-testunit",
+                "resolved_bin": "/usr/bin/systemctl",
+            }
+
+        with patch.dict(
+            os.environ,
+            {
+                "SSH_ORIGINAL_COMMAND": "systemctl status sshd",
+                "SSH_CLIENT": "192.0.2.50 1234 22",
+                "PATH": poisoned_path,
+            },
+        ):
+            with patch("ha_oob_gate.cli.send_unix_socket_request", side_effect=fake_ipc_systemctl):
+                with patch("ha_oob_gate.cli.os.geteuid", return_value=1001):
+                    with patch("ha_oob_gate.cli._resolve_safe_system_tool", side_effect=lambda t: f"/usr/bin/{t}"):
+                        with patch("ha_oob_gate.command_policy.os.path.realpath", side_effect=lambda p: p):
+                            with patch("ha_oob_gate.command_policy.os.stat", return_value=fake_root_stat):
+                                with patch("ha_oob_gate.cli._can_run_systemd_user_scope", return_value=True):
+                                    with patch(
+                                        "os.execv",
+                                        side_effect=lambda p, a: exec_user.append(
+                                            (p, a, os.environ.get("SYSTEMD_PAGER"), os.environ.get("PATH"))
+                                        ),
+                                    ):
+                                        run_ssh_enforce(self.config)
+
+        self.assertEqual(sent_ipc_payloads[-1]["params"]["ssh_client"], "192.0.2.50")
+        self.assertEqual(sent_ipc_payloads[-1]["params"]["client_ip"], "192.0.2.50")
+        prog, argv, pager_env, active_path = exec_user[0]
+        self.assertEqual(prog, "/usr/bin/systemd-run")
         self.assertIn("--user", argv)
         self.assertIn("--unit=ha-oob-ssh-testunit", argv)
         self.assertEqual(pager_env, "cat")
-        self.assertEqual(argv[-3:], ["systemctl", "status", "sshd"])
+        self.assertEqual(active_path, SAFE_SYSTEM_PATH)
+        self.assertNotIn(shadow_dir, active_path)
+        self.assertEqual(argv[-3:], ["/usr/bin/systemctl", "status", "sshd"])
+
+        # Verify grant() returns `resolved_bin` and timeout fallback uses canonical binary + SAFE_SYSTEM_PATH
+        params_uptime: dict = {"command": "uptime"}
+        with patch("ha_oob_gate.command_policy.shutil.which", return_value="/usr/bin/uptime"):
+            with patch("ha_oob_gate.command_policy.os.path.realpath", return_value="/usr/bin/uptime"):
+                with patch("ha_oob_gate.command_policy.os.stat", return_value=fake_root_stat):
+                    self.assertTrue(self.ssh_mod.validate(params_uptime, self.caller, self.config)[0])
+                    grant_uptime = self.ssh_mod.grant("req-uptime-1", params_uptime, self.caller, 60, self.config)
+        self.assertEqual(grant_uptime["resolved_bin"], "/usr/bin/uptime")
 
         exec_timeout = []
-        with patch.dict(os.environ, {"SSH_ORIGINAL_COMMAND": "uptime", "SSH_CLIENT": "192.0.2.50 1234 22"}):
-            with patch("ha_oob_gate.cli.send_unix_socket_request", return_value={"status": "approved", "max_runtime_seconds": 60}):
+        with patch.dict(
+            os.environ,
+            {
+                "SSH_ORIGINAL_COMMAND": "uptime",
+                "SSH_CLIENT": "192.0.2.50 1234 22",
+                "PATH": poisoned_path,
+            },
+        ):
+            with patch("ha_oob_gate.cli.send_unix_socket_request", return_value=grant_uptime):
                 with patch("ha_oob_gate.cli.os.geteuid", return_value=1001):
-                    with patch("ha_oob_gate.cli._can_run_systemd_user_scope", return_value=False):
-                        with patch("os.execvp", side_effect=lambda p, a: exec_timeout.append((p, a))):
-                            run_ssh_enforce(self.config)
-        self.assertEqual(exec_timeout[0][0], "timeout")
+                    with patch("ha_oob_gate.cli._resolve_safe_system_tool", side_effect=lambda t: f"/usr/bin/{t}"):
+                        with patch("ha_oob_gate.command_policy.os.path.realpath", side_effect=lambda p: p):
+                            with patch("ha_oob_gate.command_policy.os.stat", return_value=fake_root_stat):
+                                with patch("ha_oob_gate.cli._can_run_systemd_user_scope", return_value=False):
+                                    with patch(
+                                        "os.execv",
+                                        side_effect=lambda p, a: exec_timeout.append((p, a, os.environ.get("PATH"))),
+                                    ):
+                                        run_ssh_enforce(self.config)
+        self.assertEqual(exec_timeout[0][0], "/usr/bin/timeout")
         self.assertNotIn("--foreground", exec_timeout[0][1])
+        self.assertEqual(exec_timeout[0][1][-1], "/usr/bin/uptime")
+        self.assertEqual(exec_timeout[0][2], SAFE_SYSTEM_PATH)
 
     def test_pid_spoofing_blocked_and_orphaned_background_child_killed_on_revoke(self) -> None:
         # 1. Spoofed PID 1 / UID 0 is rejected

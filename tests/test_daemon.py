@@ -36,6 +36,7 @@ from ha_oob_gate.daemon import (
     load_config,
     make_http_handler,
     verify_ha_callback_origin,
+    verify_k8s_bearer_token,
     wrap_http_server_tls,
 )
 from ha_oob_gate.ipc import FrameTooLargeError, recv_json_frame
@@ -341,7 +342,28 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
         try:
             client_ctx = _build_broker_ssl_context(cert_path)
 
-            # Poll GET /v1/requests/<id> with URL-encoded query parameters (`%30` -> `0`)
+            # Plaintext HTTP connection on TLS-enabled listener MUST be rejected without crashing server
+            raw_plain = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+            try:
+                raw_plain.sendall(
+                    f"GET /v1/requests/{req_id}?caller_nonce={caller_nonce}&wait=0 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".encode(
+                        "ascii"
+                    )
+                )
+                plain_reply = raw_plain.recv(1024)
+                self.assertEqual(plain_reply, b"", f"Expected plaintext HTTP to be rejected, got: {plain_reply!r}")
+            except ConnectionError:
+                pass
+            finally:
+                raw_plain.close()
+
+            with self.assertRaises(Exception):
+                urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/v1/requests/{req_id}?caller_nonce={caller_nonce}&wait=0",
+                    timeout=3,
+                )
+
+            # Poll GET /v1/requests/<id> with URL-encoded query parameters (`%30` -> `0`) over TLS
             poll_req = urllib.request.Request(
                 f"https://127.0.0.1:{port}/v1/requests/{req_id}?caller_nonce={caller_nonce}&wait=%30",
                 method="GET",
@@ -543,10 +565,45 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
 
         self.assertFalse(k8s_mod.validate({"role": "view", "namespaces": ["*"], "reason": "wildcard"}, caller, self.config)[0])
         self.assertFalse(k8s_mod.validate({"role": "cluster-admin", "namespaces": ["default"], "reason": "bad role"}, caller, self.config)[0])
-        for bad_ns in ("kube-system", "jit-system", "cert-manager"):
+        for bad_ns in (
+            "kube-system",
+            "jit-system",
+            "cert-manager",
+            "default/../kube-system",
+            "default?dryRun=All",
+            "DefaultUpper",
+            "-leading",
+            "trailing-",
+            "ns.with.dot",
+            "a" * 64,
+        ):
             self.assertFalse(
-                k8s_mod.validate({"role": "jit-workload-operator", "namespaces": [bad_ns], "reason": "sys"}, caller, self.config)[0]
+                k8s_mod.validate({"role": "jit-workload-operator", "namespaces": [bad_ns], "reason": "sys"}, caller, self.config)[0],
+                f"Expected invalid/protected namespace {bad_ns!r} to be rejected",
             )
+
+        # Omitting optional `role` and `namespaces` persists normalized defaults in `params` and grants without KeyError
+        omitted_params: dict = {"reason": "omitted optional role and namespaces"}
+        ok_omitted, msg_omitted = k8s_mod.validate(omitted_params, caller, self.config)
+        self.assertTrue(ok_omitted, msg_omitted)
+        self.assertEqual(omitted_params["role"], "jit-workload-operator")
+        self.assertEqual(omitted_params["namespaces"], ["default"])
+        with patch(
+            "ha_oob_gate.modules.k8s_token.k8s_api_request",
+            side_effect=lambda m, p, body=None, config=None, override_token=None: (
+                {"status": {"token": "jwt-default-params"}} if p.endswith("/token") else {}
+            ),
+        ):
+            granted_defaults = k8s_mod.grant(
+                req_id="87654321-bbbb-4ccc-8ddd-1234567890ab",
+                params={"reason": "direct grant with defaults"},
+                caller=caller,
+                ttl_seconds=300,
+                config=self.config,
+            )
+        self.assertEqual(granted_defaults["status"], "approved")
+        self.assertEqual(granted_defaults["role"], "jit-workload-operator")
+        self.assertEqual(granted_defaults["namespaces"], ["default"])
 
         with patch("ha_oob_gate.daemon.trigger_ha_webhook", return_value=True):
             high = self.engine.submit_and_wait(
@@ -1104,6 +1161,70 @@ class TestDaemonEngineAndIPC(unittest.TestCase):
             self.assertEqual(res_long["code"], 202)
             self.assertEqual(captured[-1]["timeout"], 30)
             self.assertEqual(self.engine.active_requests[res_long["request_id"]]["approval_timeout_seconds"], 30)
+
+    def test_verify_k8s_bearer_token_fails_closed_when_allowlist_empty_and_enforces_match(self) -> None:
+        # 1. Empty, omitted, whitespace-only, or non-list `allowed_k8s_callers` MUST fail closed before TokenReview
+        for bad_cfg in (
+            {},
+            {"allowed_k8s_callers": []},
+            {"allowed_k8s_callers": ["   ", ""]},
+            {"allowed_k8s_callers": None},
+            {"allowed_k8s_callers": "system:serviceaccount:ns:sa"},
+        ):
+            with patch("ha_oob_gate.daemon.k8s_api_request") as tr_mock:
+                ok, _, err = verify_k8s_bearer_token("Bearer fake-k8s-jwt", bad_cfg)
+            self.assertFalse(ok, f"Expected fail-closed for config={bad_cfg!r}")
+            self.assertIn("allowed_k8s_callers", err)
+            tr_mock.assert_not_called()
+
+        # 2. Non-empty `allowed_k8s_callers` rejects unallowlisted ServiceAccounts and accepts exact match
+        strict_cfg = dict(self.config, allowed_k8s_callers=["system:serviceaccount:agents:trusted-runner"])
+
+        def fake_tr(method, path, body=None, config=None, override_token=None):
+            tok = (body or {}).get("spec", {}).get("token", "")
+            if tok == "jwt-trusted":
+                return {
+                    "status": {
+                        "authenticated": True,
+                        "user": {"username": "system:serviceaccount:agents:trusted-runner"},
+                    }
+                }
+            return {
+                "status": {
+                    "authenticated": True,
+                    "user": {"username": "system:serviceaccount:default:default"},
+                }
+            }
+
+        with patch("ha_oob_gate.daemon.k8s_api_request", side_effect=fake_tr):
+            ok_untrusted, _, err_untrusted = verify_k8s_bearer_token("Bearer jwt-untrusted", strict_cfg)
+            self.assertFalse(ok_untrusted)
+            self.assertIn("not in allowed_k8s_callers", err_untrusted)
+
+            ok_trusted, caller_trusted, _ = verify_k8s_bearer_token("Bearer jwt-trusted", strict_cfg)
+            self.assertTrue(ok_trusted)
+            self.assertEqual(caller_trusted.username, "trusted-runner")
+            self.assertEqual(caller_trusted.k8s_identity, "system:serviceaccount:agents:trusted-runner")
+
+        # 3. End-to-end HTTP POST /v1/request with default config (`allowed_k8s_callers` unset) rejects with 401
+        default_srv = ThreadingHTTPServer(("127.0.0.1", 0), make_http_handler(self.engine))
+        port = default_srv.server_address[1]
+        threading.Thread(target=default_srv.serve_forever, daemon=True).start()
+        try:
+            with patch("ha_oob_gate.daemon.k8s_api_request", side_effect=fake_tr) as http_tr_mock:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/v1/request",
+                    data=json.dumps({"module": "generic_confirm", "params": {"summary": "s", "reason": "r"}}).encode("utf-8"),
+                    headers={"Authorization": "Bearer jwt-trusted", "Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as http_err:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(http_err.exception.code, 401)
+                http_tr_mock.assert_not_called()
+        finally:
+            default_srv.shutdown()
+            default_srv.server_close()
 
 
 if __name__ == "__main__":
