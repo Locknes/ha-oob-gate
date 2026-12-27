@@ -192,7 +192,8 @@ class SshGateModule(BaseGateModule):
         config: Dict[str, Any],
     ) -> NotificationSpec:
         cmd = sanitize_text(params.get("command", ""), max_len=MAX_SSH_CMD_LEN)
-        ssh_client = sanitize_text(params.get("ssh_client", "unknown"), max_len=128)
+        raw_client = params.get("ssh_client") or params.get("client_ip") or "unknown"
+        ssh_client = sanitize_text(str(raw_client), max_len=128)
         ttl = max(60, min(int(params.get("ttl_seconds") or self.default_ttl_seconds), self.default_ttl_seconds))
 
         title = f"🌐 SSH Command [{hostname}] [{verify_code}]"
@@ -227,6 +228,18 @@ class SshGateModule(BaseGateModule):
     ) -> Dict[str, Any]:
         max_runtime = max(30, min(int(ttl_seconds), 600))
         unit_name = f"ha-oob-ssh-{req_id.replace('-', '')[:12]}"
+        resolved_bin = str(params.get("_resolved_bin") or "").strip()
+        if not resolved_bin:
+            cmd = str(params.get("command") or "").strip()
+            if cmd:
+                try:
+                    tokens = shlex.split(cmd)
+                except ValueError:
+                    tokens = []
+                if tokens:
+                    ok_cmd, bin_or_err = validate_allowed_command(tokens, self._allowed_prefixes(config))
+                    if ok_cmd:
+                        resolved_bin = bin_or_err
         verified_pid = 0
         pgid = 0
         sid = 0
@@ -240,7 +253,7 @@ class SshGateModule(BaseGateModule):
                 sid = os.getsid(caller.pid)
             except OSError:
                 sid = pgid
-        return {
+        result: Dict[str, Any] = {
             "status": "approved",
             "max_runtime_seconds": max_runtime,
             "unit_name": unit_name,
@@ -252,6 +265,9 @@ class SshGateModule(BaseGateModule):
                 "unit_name": f"{unit_name}.scope",
             },
         }
+        if resolved_bin:
+            result["resolved_bin"] = resolved_bin
+        return result
 
     def revoke(self, req_id: str, grant_metadata: Dict[str, Any], config: Dict[str, Any]) -> bool:
         """

@@ -12,6 +12,7 @@ from __future__ import annotations
 import datetime
 import re
 import time
+import urllib.parse
 from typing import Any, Dict, List, Tuple
 
 from ..k8s_client import k8s_api_request
@@ -55,6 +56,9 @@ def _resolve_allowed_roles(config: Dict[str, Any]) -> set[str]:
     ):
         allowed.add("jit-fleet-reconciler")
     return allowed
+
+# DNS-1123 label regex matching valid Kubernetes Namespace names (max 63 chars, no dots/slashes/query chars)
+NAMESPACE_NAME_REGEX = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
 
 # DNS-1123 subdomain regex matching valid Kubernetes PersistentVolumeClaim names
 PVC_NAME_REGEX = re.compile(
@@ -140,7 +144,15 @@ class K8sTokenModule(BaseGateModule):
                     False,
                     "Wildcard namespace '*' is forbidden to prevent cluster-wide read exposure; specify explicit workload namespaces",
                 )
+            if not NAMESPACE_NAME_REGEX.fullmatch(clean_ns):
+                return (
+                    False,
+                    f"Invalid namespace '{clean_ns}': must be a valid lowercase RFC 1123 DNS label ([a-z0-9-], max 63 chars)",
+                )
             cleaned_namespaces.append(clean_ns)
+
+        if not NAMESPACE_NAME_REGEX.fullmatch(fleet_ns):
+            return False, f"Configured k8s_fleet_namespace '{fleet_ns}' is not a valid RFC 1123 DNS label"
 
         if role == "jit-fleet-reconciler":
             if fleet_ns.startswith(("kube-", "cattle-")) or fleet_ns in {
@@ -194,6 +206,10 @@ class K8sTokenModule(BaseGateModule):
             return False, "A human-readable --reason is required"
         if len(reason) > 300:
             return False, "reason exceeds maximum displayable length (300 chars)"
+
+        params["role"] = role
+        params["namespaces"] = list(cleaned_namespaces)
+        params["allow_pvcs"] = list(allow_pvcs)
         return True, "ok"
 
     def format_notification(
@@ -253,14 +269,26 @@ class K8sTokenModule(BaseGateModule):
     ) -> Dict[str, Any]:
         max_ttl = int(config.get("k8s_ttl_seconds", self.default_ttl_seconds))
         ttl_seconds = max(60, min(int(ttl_seconds or max_ttl), max_ttl))
-        broker_ns = str(config.get("k8s_broker_namespace", "jit-system"))
+        broker_ns = str(config.get("k8s_broker_namespace", "jit-system")).strip()
+        if not NAMESPACE_NAME_REGEX.fullmatch(broker_ns):
+            raise ValueError(f"Invalid k8s_broker_namespace '{broker_ns}'")
         sa_prefix = str(config.get("k8s_jit_sa_prefix", "jit-oob-"))
         label_domain = str(config.get("k8s_label_domain", "oob.gate")).rstrip("/")
-        role = str(params["role"]).strip()
-        namespaces: List[str] = [str(ns).strip() for ns in params["namespaces"]]
+        role = str(params.get("role", "jit-workload-operator")).strip()
+        raw_namespaces = params.get("namespaces", ["default"])
+        if not isinstance(raw_namespaces, list) or not raw_namespaces:
+            raise ValueError("namespaces must be a non-empty list")
+        namespaces: List[str] = []
+        for raw_ns in raw_namespaces:
+            ns_clean = str(raw_ns).strip()
+            if not NAMESPACE_NAME_REGEX.fullmatch(ns_clean):
+                raise ValueError(f"Invalid Kubernetes namespace '{ns_clean}'")
+            namespaces.append(ns_clean)
         _, allow_pvcs, _ = _normalize_allow_pvcs(params.get("allow_pvcs"))
         short_id = req_id.replace("-", "")[:12]
         sa_name = build_jit_sa_name(sa_prefix, short_id, allow_pvcs)
+        q_broker_ns = urllib.parse.quote(broker_ns, safe="")
+        q_sa_name = urllib.parse.quote(sa_name, safe="")
         exp_ts = int(time.time()) + ttl_seconds
         exp_iso = datetime.datetime.fromtimestamp(exp_ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -291,7 +319,7 @@ class K8sTokenModule(BaseGateModule):
             # 1. Create ephemeral ServiceAccount in jit-system
             k8s_api_request(
                 "POST",
-                f"/api/v1/namespaces/{broker_ns}/serviceaccounts",
+                f"/api/v1/namespaces/{q_broker_ns}/serviceaccounts",
                 {
                     "apiVersion": "v1",
                     "kind": "ServiceAccount",
@@ -321,9 +349,10 @@ class K8sTokenModule(BaseGateModule):
 
             ns_role = "jit-workload-operator" if role == "jit-storage-operator" else role
             for ns in namespaces:
+                q_ns = urllib.parse.quote(ns, safe="")
                 k8s_api_request(
                     "POST",
-                    f"/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings",
+                    f"/apis/rbac.authorization.k8s.io/v1/namespaces/{q_ns}/rolebindings",
                     {
                         "apiVersion": "rbac.authorization.k8s.io/v1",
                         "kind": "RoleBinding",
@@ -337,7 +366,7 @@ class K8sTokenModule(BaseGateModule):
             # 3. Mint short-lived JWT via TokenRequest
             tok_resp = k8s_api_request(
                 "POST",
-                f"/api/v1/namespaces/{broker_ns}/serviceaccounts/{sa_name}/token",
+                f"/api/v1/namespaces/{q_broker_ns}/serviceaccounts/{q_sa_name}/token",
                 {
                     "apiVersion": "authentication.k8s.io/v1",
                     "kind": "TokenRequest",
@@ -367,18 +396,23 @@ class K8sTokenModule(BaseGateModule):
         }
 
     def revoke(self, req_id: str, grant_metadata: Dict[str, Any], config: Dict[str, Any]) -> bool:
-        sa_name = grant_metadata.get("sa_name")
-        broker_ns = grant_metadata.get("broker_namespace", config.get("k8s_broker_namespace", "jit-system"))
+        sa_name = str(grant_metadata.get("sa_name") or "").strip()
+        broker_ns = str(grant_metadata.get("broker_namespace", config.get("k8s_broker_namespace", "jit-system"))).strip()
         namespaces = grant_metadata.get("namespaces", [])
-        if not sa_name:
+        if not sa_name or not NAMESPACE_NAME_REGEX.fullmatch(broker_ns):
             return False
 
+        q_sa_name = urllib.parse.quote(sa_name, safe="")
+        q_broker_ns = urllib.parse.quote(broker_ns, safe="")
+
         for ns in namespaces:
-            if ns != "*":
+            ns_clean = str(ns).strip()
+            if ns_clean != "*" and NAMESPACE_NAME_REGEX.fullmatch(ns_clean):
+                q_ns = urllib.parse.quote(ns_clean, safe="")
                 try:
                     k8s_api_request(
                         "DELETE",
-                        f"/apis/rbac.authorization.k8s.io/v1/namespaces/{ns}/rolebindings/{sa_name}",
+                        f"/apis/rbac.authorization.k8s.io/v1/namespaces/{q_ns}/rolebindings/{q_sa_name}",
                         config=config,
                     )
                 except Exception:
@@ -386,7 +420,7 @@ class K8sTokenModule(BaseGateModule):
         try:
             k8s_api_request(
                 "DELETE",
-                f"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{sa_name}",
+                f"/apis/rbac.authorization.k8s.io/v1/clusterrolebindings/{q_sa_name}",
                 config=config,
             )
         except Exception:
@@ -394,7 +428,7 @@ class K8sTokenModule(BaseGateModule):
         try:
             k8s_api_request(
                 "DELETE",
-                f"/api/v1/namespaces/{broker_ns}/serviceaccounts/{sa_name}",
+                f"/api/v1/namespaces/{q_broker_ns}/serviceaccounts/{q_sa_name}",
                 config=config,
             )
         except Exception:

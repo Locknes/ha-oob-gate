@@ -286,6 +286,66 @@ class TestSelfUpdateModule(unittest.TestCase):
         )
         self.assertFalse(mcp_res["isError"])
 
+    def test_mint_optional_read_token_requests_checks_read_with_422_fallback(self) -> None:
+        mod = self.engine.modules["self_update"]
+        pem_path = os.path.join(self.tmp_dir.name, "gh_app.pem")
+        with open(pem_path, "w", encoding="utf-8") as pf:
+            pf.write("-----BEGIN RSA PRIVATE KEY-----\nfake\n-----END RSA PRIVATE KEY-----\n")
+
+        cfg_with_app = dict(self.config)
+        cfg_with_app["module_config"] = {
+            "self_update": dict(self.config["module_config"]["self_update"]),
+            "github_token": {
+                "app_id": "12345",
+                "installation_id": "999",
+                "private_key_path": pem_path,
+            },
+        }
+        ucfg = mod._get_update_config(cfg_with_app)
+
+        # 1. Modern GitHub App installation receives `checks: read` so private `/check-runs` works authenticated
+        requested_perms = []
+
+        def fake_gh_modern(url: str, token: str, method: str = "GET", payload: Any = None) -> Tuple[int, dict]:
+            if url.endswith("/access_tokens") and method == "POST":
+                requested_perms.append(dict((payload or {}).get("permissions", {})))
+                return 201, {"token": "ghs_with_checks_read"}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with (
+            patch("ha_oob_gate.modules.self_update.create_github_app_jwt", return_value="fake.jwt"),
+            patch("ha_oob_gate.modules.self_update._github_api_request", side_effect=fake_gh_modern),
+        ):
+            tok, _ = mod._mint_optional_read_token(ucfg)
+        self.assertEqual(tok, "ghs_with_checks_read")
+        self.assertEqual(requested_perms, [{"contents": "read", "metadata": "read", "checks": "read"}])
+
+        # 2. Legacy GitHub App installation returning 422 on `checks: read` falls back cleanly to contents+metadata
+        legacy_perms = []
+
+        def fake_gh_legacy(url: str, token: str, method: str = "GET", payload: Any = None) -> Tuple[int, dict]:
+            if url.endswith("/access_tokens") and method == "POST":
+                perms = dict((payload or {}).get("permissions", {}))
+                legacy_perms.append(perms)
+                if "checks" in perms:
+                    return 422, {"message": "The permissions requested are not granted to this installation."}
+                return 201, {"token": "ghs_fallback_contents_only"}
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with (
+            patch("ha_oob_gate.modules.self_update.create_github_app_jwt", return_value="fake.jwt"),
+            patch("ha_oob_gate.modules.self_update._github_api_request", side_effect=fake_gh_legacy),
+        ):
+            tok_legacy, _ = mod._mint_optional_read_token(ucfg)
+        self.assertEqual(tok_legacy, "ghs_fallback_contents_only")
+        self.assertEqual(
+            legacy_perms,
+            [
+                {"contents": "read", "metadata": "read", "checks": "read"},
+                {"contents": "read", "metadata": "read"},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

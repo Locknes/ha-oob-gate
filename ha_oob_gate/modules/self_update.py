@@ -258,14 +258,20 @@ class SelfUpdateModule(BaseGateModule):
                     return "", api_url
                 inst_id = str(inst_data["id"])
             _, repo_name = repo_full.split("/", 1)
-            code, tok_data = _github_api_request(
-                f"{api_url}/app/installations/{inst_id}/access_tokens",
-                app_jwt,
-                method="POST",
-                payload={"repositories": [repo_name], "permissions": {"contents": "read", "metadata": "read"}},
-            )
-            if code == 201 and tok_data.get("token"):
-                return str(tok_data["token"]), api_url
+            for perms in (
+                {"contents": "read", "metadata": "read", "checks": "read"},
+                {"contents": "read", "metadata": "read"},
+            ):
+                code, tok_data = _github_api_request(
+                    f"{api_url}/app/installations/{inst_id}/access_tokens",
+                    app_jwt,
+                    method="POST",
+                    payload={"repositories": [repo_name], "permissions": perms},
+                )
+                if code == 201 and tok_data.get("token"):
+                    return str(tok_data["token"]), api_url
+                if code != 422:
+                    break
         except Exception:
             pass
         return "", api_url

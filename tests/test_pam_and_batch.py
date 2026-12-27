@@ -290,17 +290,42 @@ class TestPamAndBatchModules(unittest.TestCase):
             self.assertTrue(ok_v, msg_v)
             batch_mod.cleanup_pending_request({"_staged_path": None})
 
-        # 2. Protected gate paths and interactive shells are still rejected
-        for bad_script in (
-            "cat /etc/ha-sudo/config.json",
-            "sed -i 's/requisite/optional/' /etc/pam.d/sudo",
-            "echo 'ALL ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers",
-            "echo 'x' # " + ("A" * 600),
+        # 2. Oversized / empty / unreasoned scripts are rejected synchronously by validate() without network I/O,
+        #    while gate/PAM/sudoers paths are staged for human review and masked/RO-bound at runtime via mount namespaces.
+        with patch(
+            "urllib.request.urlopen",
+            side_effect=AssertionError("Hermetic unit test must never perform unmocked outbound HTTP calls"),
         ):
-            res = self.engine.submit_and_wait(
-                "sudo_batch", {"script_content": bad_script, "reason": "tamper test"}, caller, wait_seconds=0
-            )
-            self.assertEqual(res["status"], "error")
+            for rejected_params in (
+                {"script_content": "echo 'x' # " + ("A" * 600), "reason": "oversized blind-tail test"},
+                {"script_content": "   ", "reason": "empty script"},
+                {"script_content": "#!/bin/bash\n", "reason": "shebang only"},
+                {"script_content": "echo ok", "reason": ""},
+            ):
+                res = self.engine.submit_and_wait("sudo_batch", rejected_params, caller, wait_seconds=0)
+                self.assertEqual(res["status"], "error")
+                self.assertEqual(res["code"], 403)
+
+            staged_webhooks = []
+            with patch(
+                "ha_oob_gate.daemon.trigger_ha_webhook",
+                side_effect=lambda c, p: (staged_webhooks.append(p) or True),
+            ):
+                for runtime_isolated_script in (
+                    "cat /etc/ha-sudo/config.json",
+                    "sed -i 's/requisite/optional/' /etc/pam.d/sudo",
+                    "echo 'ALL ALL=(ALL) NOPASSWD:ALL' >> /etc/sudoers",
+                ):
+                    pending_iso = self.engine.submit_and_wait(
+                        "sudo_batch",
+                        {"script_content": runtime_isolated_script, "reason": "verify runtime namespace isolation"},
+                        caller,
+                        wait_seconds=0,
+                    )
+                    self.assertEqual(pending_iso["status"], "pending")
+                    self.assertEqual(pending_iso["code"], 202)
+                    self.engine.cancel_pending_request(pending_iso["request_id"], pending_iso["caller_nonce"])
+            self.assertGreaterEqual(len(staged_webhooks), 3)
 
         # 3. CWD symlink TOCTOU detection
         real_dir = os.path.join(self.tmp_dir.name, "work_real")
@@ -339,6 +364,10 @@ class TestPamAndBatchModules(unittest.TestCase):
         self.assertIn("--property=ProtectHome=yes", joined)
         self.assertIn("--property=PrivateTmp=yes", joined)
         self.assertIn("--property=InaccessiblePaths=/etc/ha-sudo /run/ha-sudo/tickets /dev/shm /run/user", joined)
+        self.assertIn(
+            "--property=ReadOnlyPaths=/usr/local/libexec/ha-sudo /etc/pam.d /etc/sudoers /etc/sudoers.d /etc/systemd /etc/ssh /run/ha-sudo/staged",
+            joined,
+        )
         self.assertEqual(run_kwargs["env"]["HOME"], "/tmp")
 
         # 5. End-to-end async TOCTOU snapshot execution

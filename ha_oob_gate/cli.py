@@ -35,6 +35,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional, Tuple
 
+from .command_policy import SAFE_SYSTEM_PATH, _is_within_safe_bin_dirs, resolve_canonical_binary
 from .daemon import (
     DEFAULT_CONFIG_PATH,
     DEFAULT_TLS_CERT_PATH,
@@ -235,17 +236,39 @@ def run_pam_gate(config: Dict[str, Any], username: str, command: str) -> None:
     sys.exit(1)
 
 
+def _resolve_safe_system_tool(tool_name: str) -> Optional[str]:
+    """Resolve a system wrapper (`systemd-run`, `timeout`, `true`) strictly via `SAFE_SYSTEM_PATH` and root ownership."""
+    candidate = shutil.which(tool_name, path=SAFE_SYSTEM_PATH)
+    if not candidate:
+        return None
+    real_bin = os.path.realpath(candidate)
+    if not _is_within_safe_bin_dirs(real_bin):
+        return None
+    try:
+        st = os.stat(real_bin)
+    except OSError:
+        return None
+    if st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+        return None
+    return real_bin
+
+
 def _can_run_systemd_user_scope() -> bool:
     """Return True if `systemd-run --user --scope` is functional for the current session."""
-    if not shutil.which("systemd-run"):
+    systemd_run_bin = _resolve_safe_system_tool("systemd-run")
+    if not systemd_run_bin:
         return False
+    true_bin = _resolve_safe_system_tool("true") or "/bin/true"
     uid = os.getuid()
     xdg = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{uid}"
     if not os.environ.get("DBUS_SESSION_BUS_ADDRESS") and not os.path.exists(os.path.join(xdg, "bus")):
         return False
     try:
+        probe_env = dict(os.environ)
+        probe_env["PATH"] = SAFE_SYSTEM_PATH
         probe = subprocess.run(
-            ["systemd-run", "--user", "--scope", "--quiet", "--", "true"],
+            [systemd_run_bin, "--user", "--scope", "--quiet", "--", true_bin],
+            env=probe_env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=2,
@@ -283,7 +306,12 @@ def run_ssh_enforce(config: Dict[str, Any]) -> None:
         {
             "action": "module_request",
             "module": "ssh_gate",
-            "params": {"command": ssh_cmd, "client_ip": ssh_client, "pid": os.getpid()},
+            "params": {
+                "command": ssh_cmd,
+                "ssh_client": ssh_client,
+                "client_ip": ssh_client,
+                "pid": os.getpid(),
+            },
         },
         timeout=float(config["timeout_seconds"]) + 15,
     )
@@ -293,8 +321,6 @@ def run_ssh_enforce(config: Dict[str, Any]) -> None:
 
     max_runtime = int(resp.get("max_runtime_seconds", config.get("timeout_seconds", 900)))
     unit_name = str(resp.get("unit_name") or f"ha-oob-ssh-{os.getpid()}")
-    sys.stderr.write(f"[ha-oob-gate] ✅ Approved! Executing (max runtime {max_runtime}s)...\n")
-    sys.stderr.flush()
 
     try:
         cmd_argv = shlex.split(ssh_cmd)
@@ -304,15 +330,29 @@ def run_ssh_enforce(config: Dict[str, Any]) -> None:
     if not cmd_argv:
         sys.exit(1)
 
+    os.environ["PATH"] = SAFE_SYSTEM_PATH
     os.environ["PAGER"] = "cat"
     os.environ["SYSTEMD_PAGER"] = "cat"
     os.environ["GIT_PAGER"] = "cat"
 
-    if os.geteuid() != 0 and _can_run_systemd_user_scope():
-        os.execvp(
-            "systemd-run",
+    candidate_bin = str(resp.get("resolved_bin") or cmd_argv[0]).strip()
+    ok_bin, canonical_bin, _ = resolve_canonical_binary(candidate_bin)
+    if not ok_bin:
+        sys.stderr.write(f"[ha-oob-gate] ❌ Security error resolving approved command binary: {canonical_bin}\n")
+        sys.exit(1)
+    cmd_argv[0] = canonical_bin
+
+    sys.stderr.write(f"[ha-oob-gate] ✅ Approved! Executing (max runtime {max_runtime}s)...\n")
+    sys.stderr.flush()
+
+    systemd_run_bin = _resolve_safe_system_tool("systemd-run")
+    timeout_bin = _resolve_safe_system_tool("timeout")
+
+    if os.geteuid() != 0 and systemd_run_bin and _can_run_systemd_user_scope():
+        os.execv(
+            systemd_run_bin,
             [
-                "systemd-run",
+                systemd_run_bin,
                 "--user",
                 "--scope",
                 "--quiet",
@@ -322,11 +362,11 @@ def run_ssh_enforce(config: Dict[str, Any]) -> None:
                 *cmd_argv,
             ],
         )
-    elif os.geteuid() == 0 and shutil.which("systemd-run"):
-        os.execvp(
-            "systemd-run",
+    elif os.geteuid() == 0 and systemd_run_bin:
+        os.execv(
+            systemd_run_bin,
             [
-                "systemd-run",
+                systemd_run_bin,
                 "--scope",
                 "--quiet",
                 f"--unit={unit_name}",
@@ -335,11 +375,11 @@ def run_ssh_enforce(config: Dict[str, Any]) -> None:
                 *cmd_argv,
             ],
         )
-    elif shutil.which("timeout"):
-        os.execvp(
-            "timeout",
+    elif timeout_bin:
+        os.execv(
+            timeout_bin,
             [
-                "timeout",
+                timeout_bin,
                 "--signal=TERM",
                 "--kill-after=5s",
                 f"{max_runtime}s",
@@ -613,7 +653,7 @@ def cmd_confirm(args: argparse.Namespace, config: Dict[str, Any]) -> None:
         timeout=float(config["timeout_seconds"]) + 15,
     )
     if resp.get("status") == "approved":
-        sig = str(resp.get("receipt_signature", ""))
+        sig = str(resp.get("receipt_hmac") or resp.get("receipt_signature") or "")
         sys.stderr.write(f"[oob-auth] ✅ Confirmed! Receipt signature: {sig}\n")
         sys.stdout.write(f"{sig}\n")
         sys.exit(0)

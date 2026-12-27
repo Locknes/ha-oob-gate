@@ -100,6 +100,20 @@ class TestCliMcpAndTokenRotation(unittest.TestCase):
                     self.assertEqual(sf.read(), "top-secret-api-token")
                 self.assertIn("[oob-auth]", err_sec.getvalue())
 
+                # 3. `oob-auth confirm` -> stdout emits `receipt_hmac` returned by GenericConfirmModule.grant()
+                expected_hmac = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                out_conf, err_conf = io.StringIO(), io.StringIO()
+                with patch(
+                    "ha_oob_gate.cli.send_unix_socket_request",
+                    return_value={"status": "approved", "approved_at": 1700000000, "receipt_hmac": expected_hmac},
+                ):
+                    with redirect_stdout(out_conf), redirect_stderr(err_conf):
+                        with self.assertRaises(SystemExit) as cm_conf:
+                            cli_mod.main(["confirm", "--summary", "Rotate TLS cert", "--reason", "Scheduled maintenance"])
+                        self.assertEqual(cm_conf.exception.code, 0)
+                self.assertEqual(out_conf.getvalue(), f"{expected_hmac}\n")
+                self.assertIn(expected_hmac, err_conf.getvalue())
+
     def test_mcp_server_version_and_ha_api_lease_workflow(self) -> None:
         init_resp = handle_mcp_jsonrpc_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, self.config)
         self.assertEqual(init_resp["result"]["serverInfo"]["name"], "ha-oob-gate")
