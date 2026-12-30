@@ -340,35 +340,115 @@ class TestPamAndBatchModules(unittest.TestCase):
         self.assertEqual(toctou_res["status"], "error")
         self.assertIn("TOCTOU", toctou_res["message"])
 
-        # 4. Root execution command enforces ProtectHome=yes, /home + /dev/shm + /run/user masks, and fail-closed capsh
-        params_fail = {"script_content": "echo hi", "reason": "missing capsh"}
+        # 4. Root execution enforces native systemd --no-block isolation, PrivatePIDs=yes, optional '-' prefixes,
+        #    file-based stdout/stderr capture, fail-closed checks, and exact exit code propagation.
+        params_fail = {"script_content": "echo hi", "reason": "missing systemctl"}
         self.assertTrue(batch_mod.validate(params_fail, caller, self.config)[0])
         with patch("os.geteuid", return_value=0):
-            with patch("shutil.which", side_effect=lambda b, **kw: None if b == "capsh" else f"/usr/bin/{b}"):
-                fail_res = batch_mod.grant("req-no-capsh", params_fail, caller, 60, self.config)
+            with patch("shutil.which", side_effect=lambda b, **kw: None if b == "systemctl" else f"/usr/bin/{b}"):
+                fail_res = batch_mod.grant("req-no-systemctl", params_fail, caller, 60, self.config)
                 self.assertEqual(fail_res["status"], "error")
+
+        params_fail_run = {"script_content": "echo hi", "reason": "missing systemd-run"}
+        self.assertTrue(batch_mod.validate(params_fail_run, caller, self.config)[0])
+        with patch("os.geteuid", return_value=0):
+            with patch("shutil.which", side_effect=lambda b, **kw: None if b == "systemd-run" else f"/usr/bin/{b}"):
+                fail_run_res = batch_mod.grant("req-no-sdrun", params_fail_run, caller, 60, self.config)
+                self.assertEqual(fail_run_res["status"], "error")
 
         params_root = {"script_content": "echo BATCH_OK", "reason": "verify mount isolation"}
         self.assertTrue(batch_mod.validate(params_root, caller, self.config)[0])
         recorded = []
+        captured_out_paths = []
+
+        def _fake_root_run(cmd, **kw):
+            recorded.append((cmd, kw))
+            if cmd[0].endswith("systemctl") and cmd[1] == "--version":
+                return subprocess.CompletedProcess(cmd, 0, "systemd 257 (257-23.el10_2.2)\n", "")
+            if cmd[0].endswith("systemd-run"):
+                for arg in cmd:
+                    if arg.startswith("--property=StandardOutput=file:"):
+                        p = arg.split(":", 1)[1]
+                        captured_out_paths.append(p)
+                        with open(p, "w", encoding="utf-8") as f:
+                            f.write("BATCH_OK\n")
+                    elif arg.startswith("--property=StandardError=file:"):
+                        captured_out_paths.append(arg.split(":", 1)[1])
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0].endswith("systemctl") and cmd[1] == "show":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "ActiveState=active\nSubState=exited\nResult=success\nExecMainCode=1\nExecMainStatus=0\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
         with patch("os.geteuid", return_value=0):
-            with patch("shutil.which", side_effect=lambda b, **kw: f"/usr/bin/{b}"):
-                with patch(
-                    "subprocess.run",
-                    side_effect=lambda cmd, **kw: (recorded.append((cmd, kw)) or subprocess.CompletedProcess(cmd, 0, "BATCH_OK\n", "")),
-                ):
-                    root_res = batch_mod.grant("req-root-ok", params_root, caller, 60, self.config)
+            with patch("os.path.isdir", side_effect=lambda p: True if p == "/run/systemd/system" else os.path.exists(p) and os.stat(p).st_mode & 0o40000 != 0):
+                with patch("shutil.which", side_effect=lambda b, **kw: f"/usr/bin/{b}"):
+                    with patch("subprocess.run", side_effect=_fake_root_run):
+                        root_res = batch_mod.grant("req-root-ok", params_root, caller, 60, self.config)
         self.assertEqual(root_res["status"], "approved")
-        cmd_argv, run_kwargs = recorded[0]
+        self.assertEqual(root_res["exit_code"], 0)
+        self.assertEqual(root_res["stdout"], "BATCH_OK\n")
+        launch_entry = [entry for entry in recorded if entry[0][0].endswith("systemd-run")][0]
+        cmd_argv, run_kwargs = launch_entry
         joined = " ".join(cmd_argv)
-        self.assertIn("--property=ProtectHome=yes", joined)
-        self.assertIn("--property=PrivateTmp=yes", joined)
-        self.assertIn("--property=InaccessiblePaths=/etc/ha-sudo /run/ha-sudo/tickets /dev/shm /run/user", joined)
+        self.assertIn("--no-block", cmd_argv)
+        self.assertNotIn("--pipe", cmd_argv)
+        self.assertNotIn("unshare", joined)
+        self.assertIn("--property=Type=oneshot", cmd_argv)
+        self.assertIn("--property=RemainAfterExit=yes", cmd_argv)
+        self.assertIn("--property=TimeoutStartSec=60", cmd_argv)
+        self.assertIn("--property=ProtectHome=yes", cmd_argv)
+        self.assertIn("--property=PrivateTmp=yes", cmd_argv)
+        self.assertIn("--property=PrivatePIDs=yes", cmd_argv)
+        self.assertIn("--property=LimitFSIZE=16M", cmd_argv)
+        self.assertIn("--property=InaccessiblePaths=/etc/ha-sudo -/run/ha-sudo/tickets -/dev/shm -/run/user -", joined)
         self.assertIn(
-            "--property=ReadOnlyPaths=/usr/local/libexec/ha-sudo /etc/pam.d /etc/sudoers /etc/sudoers.d /etc/systemd /etc/ssh /run/ha-sudo/staged",
+            "--property=ReadOnlyPaths=/usr/local/libexec/ha-sudo /etc/pam.d /etc/sudoers -/etc/sudoers.d /etc/systemd /etc/ssh /run/ha-sudo/staged",
             joined,
         )
+        self.assertIn("--property=CapabilityBoundingSet=~CAP_SYS_ADMIN", joined)
+        self.assertIn("--property=StandardInput=null", cmd_argv)
+        self.assertIn("--property=StandardOutput=file:", joined)
+        self.assertIn("--property=StandardError=file:", joined)
         self.assertEqual(run_kwargs["env"]["HOME"], "/tmp")
+        self.assertEqual(len(captured_out_paths), 2)
+        for p in captured_out_paths:
+            self.assertFalse(os.path.exists(p))
+
+        # Verify non-zero exit status propagation
+        params_nz = {"script_content": "echo ERR_OUT >&2; exit 7", "reason": "verify exit code"}
+        self.assertTrue(batch_mod.validate(params_nz, caller, self.config)[0])
+
+        def _fake_nz_run(cmd, **kw):
+            if cmd[0].endswith("systemctl") and cmd[1] == "--version":
+                return subprocess.CompletedProcess(cmd, 0, "systemd 257\n", "")
+            if cmd[0].endswith("systemd-run"):
+                for arg in cmd:
+                    if arg.startswith("--property=StandardError=file:"):
+                        with open(arg.split(":", 1)[1], "w", encoding="utf-8") as f:
+                            f.write("ERR_OUT\n")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0].endswith("systemctl") and cmd[1] == "show":
+                return subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    "ActiveState=failed\nSubState=failed\nResult=exit-code\nExecMainCode=1\nExecMainStatus=7\n",
+                    "",
+                )
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch("os.geteuid", return_value=0):
+            with patch("os.path.isdir", side_effect=lambda p: True if p == "/run/systemd/system" else os.path.exists(p) and os.stat(p).st_mode & 0o40000 != 0):
+                with patch("shutil.which", side_effect=lambda b, **kw: f"/usr/bin/{b}"):
+                    with patch("subprocess.run", side_effect=_fake_nz_run):
+                        nz_res = batch_mod.grant("req-root-nz", params_nz, caller, 60, self.config)
+        self.assertEqual(nz_res["status"], "approved")
+        self.assertEqual(nz_res["exit_code"], 7)
+        self.assertEqual(nz_res["stderr"], "ERR_OUT\n")
 
         # 5. End-to-end async TOCTOU snapshot execution
         captured_wh = []

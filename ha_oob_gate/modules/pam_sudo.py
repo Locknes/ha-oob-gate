@@ -43,6 +43,51 @@ from . import BaseGateModule, CallerInfo, NotificationSpec
 
 MAX_DISPLAY_CMD_LEN = 500
 MAX_DISPLAY_SCRIPT_LEN = 600
+MAX_BATCH_OUTPUT_BYTES = 16384
+
+
+def _detect_systemd_major_version(systemctl_bin: str) -> Optional[int]:
+    """Return the installed systemd major version (e.g. 257), or None if undetectable."""
+    try:
+        proc = subprocess.run(
+            [systemctl_bin, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        m = re.search(r"systemd\s+(\d+)", proc.stdout or "")
+        if m:
+            return int(m.group(1))
+    except Exception:
+        pass
+    return None
+
+
+def _read_tail_text(path: str, max_bytes: int = MAX_BATCH_OUTPUT_BYTES) -> str:
+    """Safely read at most the trailing `max_bytes` of a root-owned output file without following symlinks."""
+    if not path or not os.path.exists(path):
+        return ""
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        try:
+            st = os.fstat(fd)
+            if st.st_size > max_bytes:
+                os.lseek(fd, st.st_size - max_bytes, os.SEEK_SET)
+            chunks: List[bytes] = []
+            remaining = max_bytes
+            while remaining > 0:
+                chunk = os.read(fd, min(4096, remaining))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks).decode("utf-8", errors="replace")
+        finally:
+            os.close(fd)
+    except OSError:
+        return ""
 ALLOWED_BATCH_SHEBANG_RE = re.compile(r"^#!\s*(?:/bin/bash|/usr/bin/bash|/usr/bin/env\s+bash)\s*$")
 
 FORBIDDEN_PINNED_SUDO_FLAGS = frozenset(
@@ -699,6 +744,11 @@ class SudoBatchModule(BaseGateModule):
         expected_cwd = params.get("_staged_cwd") or "/"
         raw_cwd = params.get("_staged_raw_cwd") or expected_cwd
         unit_name = f"ha-sudo-batch-{req_id.replace('-', '')[:12]}"
+        unit_service = f"{unit_name}.service"
+        systemctl_bin: Optional[str] = None
+        unit_launched = False
+        out_path = ""
+        err_path = ""
 
         try:
             if not staged_path or not os.path.exists(staged_path):
@@ -728,66 +778,139 @@ class SudoBatchModule(BaseGateModule):
             }
 
             if os.geteuid() == 0:
-                capsh_bin = shutil.which("capsh", path=clean_env["PATH"])
-                unshare_bin = shutil.which("unshare", path=clean_env["PATH"])
                 systemd_run_bin = shutil.which("systemd-run", path=clean_env["PATH"])
-                if not systemd_run_bin or not os.path.isdir("/run/systemd/system") or not unshare_bin or not capsh_bin:
+                systemctl_bin = shutil.which("systemctl", path=clean_env["PATH"])
+                if not systemd_run_bin or not systemctl_bin or not os.path.isdir("/run/systemd/system"):
                     return {
                         "status": "error",
-                        "message": "Security error: systemd-run, unshare, and capsh are required for root cgroup, PID, mount, and capability isolation",
+                        "message": "Security error: systemd-run and systemctl are required for root cgroup, PID, mount, and capability isolation",
                     }
-                # Kernel mount-namespace & capability guardrails (fail-closed, zero `|| true` fallbacks):
-                # - Inaccessible mode-000 tmpfs masks on gate secrets/tickets and mutable user/IPC dirs
-                # - Isolated private tmpfs on /tmp and /var/tmp
+
+                ticket_dir = config.get("ticket_dir", "/run/ha-sudo")
+                out_dir = os.path.join(ticket_dir, "batch_out")
+                os.makedirs(out_dir, exist_ok=True)
+                os.chmod(out_dir, 0o700)
+                out_path = os.path.join(out_dir, f"{unit_name}.out")
+                err_path = os.path.join(out_dir, f"{unit_name}.err")
+                oflags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                for p in (out_path, err_path):
+                    fd = os.open(p, oflags, 0o600)
+                    try:
+                        os.fchmod(fd, 0o600)
+                    except OSError:
+                        pass
+                    os.close(fd)
+
+                sd_major = _detect_systemd_major_version(systemctl_bin)
+                # Native systemd transient unit guardrails (no --pipe FD passing, no CAP_SYS_ADMIN conflict):
+                # - Inaccessible mode-000 masks on gate secrets/tickets, mutable user/IPC dirs, and batch_out
                 # - Read-only bind mounts on PAM, sudoers, systemd, SSH, and gate code
-                ns_guard = (
-                    "set -euo pipefail; "
-                    "for d in /etc/ha-sudo /run/ha-sudo/tickets /home /dev/shm /run/user; do "
-                    "  if [ -d \"$d\" ]; then mount -t tmpfs -o ro,nosuid,nodev,noexec,size=4k,mode=000 tmpfs \"$d\"; fi; "
-                    "done; "
-                    "for priv_tmp in /tmp /var/tmp; do "
-                    "  if [ -d \"$priv_tmp\" ]; then mount -t tmpfs -o nosuid,nodev,size=64m,mode=1777 tmpfs \"$priv_tmp\"; fi; "
-                    "done; "
-                    "for ro in /usr/local/libexec/ha-sudo /etc/pam.d /etc/sudoers /etc/sudoers.d /etc/systemd /etc/ssh /run/ha-sudo/staged; do "
-                    "  if [ -e \"$ro\" ]; then mount --bind \"$ro\" \"$ro\" && mount -o remount,ro,bind \"$ro\"; fi; "
-                    "done; "
-                    "mount -t proc proc /proc; "
-                    f"[ -x {shlex.quote(capsh_bin)} ] || exit 1; "
-                    f"exec {shlex.quote(capsh_bin)} "
-                    "--drop=cap_sys_admin,cap_sys_ptrace,cap_sys_module,cap_sys_rawio,cap_sys_boot,cap_mac_admin,cap_mac_override,cap_dac_read_search "
-                    "-- -c 'exec /bin/bash \"$1\"' _ \"$1\""
-                )
+                # - Optional '-' prefix only for directories that may not exist on all hosts/states
                 exec_cmd = [
                     systemd_run_bin,
-                    "--wait",
-                    "--pipe",
-                    "--collect",
-                    f"--unit={unit_name}",
+                    "--no-block",
                     "--quiet",
+                    f"--unit={unit_service}",
+                    "--property=Type=oneshot",
+                    "--property=RemainAfterExit=yes",
+                    f"--property=TimeoutStartSec={max_runtime}",
                     f"--property=RuntimeMaxSec={max_runtime}",
                     "--property=PrivateTmp=yes",
                     "--property=ProtectHome=yes",
                     "--property=ProtectControlGroups=yes",
                     "--property=ProtectKernelModules=yes",
                     "--property=ProtectKernelTunables=yes",
-                    "--property=InaccessiblePaths=/etc/ha-sudo /run/ha-sudo/tickets /dev/shm /run/user",
-                    "--property=ReadOnlyPaths=/usr/local/libexec/ha-sudo /etc/pam.d /etc/sudoers /etc/sudoers.d /etc/systemd /etc/ssh /run/ha-sudo/staged",
-                    "--property=CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_BOOT CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_DAC_READ_SEARCH",
-                    unshare_bin,
-                    "--mount",
-                    "--propagation",
-                    "private",
-                    "--pid",
-                    "--fork",
-                    "/bin/bash",
-                    "-c",
-                    ns_guard,
-                    "ha-sudo-ns-guard",
-                    staged_path,
                 ]
-            else:
-                exec_cmd = ["/bin/bash", staged_path]
+                if sd_major is None or sd_major >= 256:
+                    exec_cmd.append("--property=PrivatePIDs=yes")
+                exec_cmd.extend([
+                    "--property=LimitFSIZE=16M",
+                    f"--property=InaccessiblePaths=/etc/ha-sudo -/run/ha-sudo/tickets -/dev/shm -/run/user -{out_dir}",
+                    "--property=ReadOnlyPaths=/usr/local/libexec/ha-sudo /etc/pam.d /etc/sudoers -/etc/sudoers.d /etc/systemd /etc/ssh /run/ha-sudo/staged",
+                    "--property=CapabilityBoundingSet=~CAP_SYS_ADMIN CAP_SYS_PTRACE CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_BOOT CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_DAC_READ_SEARCH",
+                    "--property=StandardInput=null",
+                    f"--property=StandardOutput=file:{out_path}",
+                    f"--property=StandardError=file:{err_path}",
+                    f"--working-directory={cwd}",
+                    f"--setenv=PATH={clean_env['PATH']}",
+                    f"--setenv=HOME={clean_env['HOME']}",
+                    f"--setenv=USER={clean_env['USER']}",
+                    f"--setenv=LOGNAME={clean_env['LOGNAME']}",
+                    f"--setenv=LANG={clean_env['LANG']}",
+                    "/bin/bash",
+                    staged_path,
+                ])
 
+                unit_launched = True
+                launch = subprocess.run(
+                    exec_cmd,
+                    cwd=cwd,
+                    env=clean_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    close_fds=True,
+                )
+                if launch.returncode != 0:
+                    return {
+                        "status": "error",
+                        "message": f"Failed to launch transient batch unit: {(launch.stderr or launch.stdout).strip()}",
+                    }
+
+                start_poll = time.monotonic()
+                deadline = start_poll + max_runtime + 5
+                kv: Dict[str, str] = {}
+                timed_out = True
+                while time.monotonic() < deadline:
+                    show_proc = subprocess.run(
+                        [
+                            systemctl_bin,
+                            "show",
+                            "-p",
+                            "ActiveState,SubState,Result,ExecMainCode,ExecMainStatus",
+                            unit_service,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                    kv = {}
+                    for line in (show_proc.stdout or "").splitlines():
+                        if "=" in line:
+                            k, v = line.split("=", 1)
+                            kv[k.strip()] = v.strip()
+                    active_state = kv.get("ActiveState", "")
+                    if active_state in ("active", "failed", "inactive"):
+                        timed_out = False
+                        break
+                    time.sleep(0.05 if (time.monotonic() - start_poll) < 1.0 else 0.15)
+
+                result = kv.get("Result", "")
+                active_state = kv.get("ActiveState", "")
+                if timed_out or result == "timeout":
+                    return {"status": "error", "message": f"Batch execution timed out after {max_runtime}s"}
+
+                if result == "success" and active_state == "active":
+                    exit_code = 0
+                else:
+                    try:
+                        parsed_status = int(kv.get("ExecMainStatus") or 0)
+                    except ValueError:
+                        parsed_status = 0
+                    exit_code = parsed_status if parsed_status != 0 else (1 if active_state == "failed" else 0)
+
+                stdout_text = _read_tail_text(out_path)
+                stderr_text = _read_tail_text(err_path)
+                return {
+                    "status": "approved",
+                    "exit_code": exit_code,
+                    "stdout": stdout_text,
+                    "stderr": stderr_text,
+                    "staged_sha256": expected_sha,
+                }
+
+            exec_cmd = ["/bin/bash", staged_path]
             try:
                 proc = subprocess.run(
                     exec_cmd,
@@ -800,14 +923,6 @@ class SudoBatchModule(BaseGateModule):
                     close_fds=True,
                 )
             except subprocess.TimeoutExpired:
-                if os.geteuid() == 0 and shutil.which("systemctl"):
-                    for suffix in (".service", ".scope"):
-                        subprocess.run(
-                            ["systemctl", "kill", "--signal=SIGKILL", f"{unit_name}{suffix}"],
-                            check=False,
-                            stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL,
-                        )
                 return {"status": "error", "message": f"Batch execution timed out after {max_runtime}s"}
 
             return {
@@ -818,14 +933,24 @@ class SudoBatchModule(BaseGateModule):
                 "staged_sha256": expected_sha,
             }
         finally:
-            if os.geteuid() == 0 and shutil.which("systemctl"):
-                for suffix in (".service", ".scope"):
+            if os.geteuid() == 0 and unit_launched and systemctl_bin:
+                for subcmd in (
+                    [systemctl_bin, "stop", unit_service],
+                    [systemctl_bin, "kill", "--signal=SIGKILL", unit_service],
+                    [systemctl_bin, "reset-failed", unit_service],
+                ):
                     subprocess.run(
-                        ["systemctl", "kill", "--signal=SIGKILL", f"{unit_name}{suffix}"],
+                        subcmd,
                         check=False,
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+            for p in (out_path, err_path):
+                if p and os.path.exists(p):
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
             self.cleanup_pending_request(params)
 
     def revoke(self, req_id: str, grant_metadata: Dict[str, Any], config: Dict[str, Any]) -> bool:
